@@ -210,7 +210,7 @@ project with both fields and an `objects` array, even for a single gizmo. Each g
 which may contain several gizmos.
 
 Releases capture this copy with the code. The shop displays the selected release's
-name and description; creators enter a gem price when submitting for review.
+name and description; creators enter a stone price when submitting for review.
 Changing product copy requires a new release and approval. Price and authenticated
 creator identity remain shop-owned. Both metadata fields are required for shop
 submissions.
@@ -422,8 +422,29 @@ A `burst` has radius .1–8 cells, 0–24 particles, a hex color and optional `f
 emoji/1–4 `particleEmojis` (single pictographs). Optional `impulse` uses scale
 1–1.5 and rotation ±.3 radians, with an optional shorter `durationMs`.
 `cameraShake` is limited to strength 0–18 and 1–500 ms; Scape attenuates it
-within 14 cells and suppresses it for reduced motion. `haptic: 'light' | 'heavy'`
-is optional initiating-player feedback; device support determines delivery.
+within 14 cells and suppresses it for reduced motion. `haptic` is optional initiating-player feedback: `'light'`, `'heavy'`, or a custom
+`GizmoHapticPattern`. Custom patterns use 1–16 transient/continuous events with
+`delayMs`, `intensity` and `sharpness` (0–1); continuous events also require
+`durationMs` (at least 1 ms). Every event starts before the feedback ends and
+continuous events finish within it, with a 2000 ms overall limit. For example:
+
+```ts
+haptic: {
+  fallback: 'light',
+  events: [
+    { kind: 'continuous', delayMs: 0, durationMs: 300, intensity: 0.22, sharpness: 0.38 },
+    { kind: 'transient', delayMs: 170, intensity: 0.34, sharpness: 0.92 },
+  ],
+}
+```
+
+Native iOS builds advertising `customPatternsVersion >= 1` play these events.
+A new custom pattern replaces the previous custom pattern. Backgrounding stops
+playback; returning does not resume it. Optional `fallback: 'light' | 'heavy'`
+uses the existing preset on older/unsupported builds. Browser delivery retains
+the existing preset behavior (heavy vibration where supported); it does not
+approximate custom intensity/sharpness. Playback failures stay silent for that
+gesture. Device support determines delivery and physical feel requires device review.
 
 Scape validates feedback before applying an action, then shares it with active participants on the same floor. Retries and repeated snapshots do not replay it; late joins do not receive old effects. Floor changes, removed sources and inactive gameplay cancel stale output. Delivery is best effort. Reduced motion suppresses particle travel, sprite impulses and camera shake.
 
@@ -575,8 +596,7 @@ change floors/worlds, select another player or confer admission.
 deadline. Scape checks collision and player occupancy. Removed destinations cannot be used.
 A missing/ambiguous linked destination is inert. Walkability remains independent.
 
-Optional `feedback` contains `durationMs`, non-looping `audio` and `haptic` (`light`
-or `heavy`); only the moving player receives this feedback. Optional `arrival`
+Optional `feedback` contains `durationMs`, non-looping `audio` and `haptic` (a preset or custom pattern); only the moving player receives this feedback. Optional `arrival`
 contains `durationMs` (1–2000), starting `scale` (0.1–1), and `trail` with hex `color`
 and `opacity` (0–1). Reduced motion suppresses arrival scale/trails. Pending audio
 is cancelled when its source, floor or
@@ -765,6 +785,12 @@ a shared field whose value is `label` or `card`; absent values default to a pric
 label. Include it in portable configuration with an initial default and an
 editor action if owners can choose permanent mini cards. The token state field contains `null` or a `GizmoMarketToken`
 with `address`, `symbol` and `name`, checked by `validGizmoMarketToken`.
+The updated host additionally accepts `chain: 'ethereum'` with a lowercase,
+nonzero 20-byte contract address; omitted chain retains Solana meaning.
+`validEthereumToken` checks this canonical address syntax, not token existence.
+Ethereum means mainnet only; other EVM networks are rejected. Keep the existing
+`solana-token` capability name for declaration compatibility; older hosts cannot
+read the new Ethereum selection and must be upgraded before use.
 `GizmoMarket` describes the declaration; `validGizmoMarket` validates its fixed
 provider/field/action shape. `validSolanaMint` checks bounded base58 address syntax
 (it does not prove that an account exists or is a token mint). The address
@@ -772,9 +798,9 @@ is the stable mint identity; a symbol is only a search/display label. The named
 editor action accepts `{ [field]: token }`; include that field in `configuration`
 for copied drops. `editPolicy: 'placer-admin'` limits selection to world managers.
 
-Scape supplies a native Configure search picker, deduplicated Solana-only results,
+Scape supplies a native Configure search picker, deduplicated Solana and Ethereum mainnet results,
 quote details and transient world text. DEX Screener requests are shared per client,
-batched by mint and refreshed every 30 seconds for observed tickers. Search uses a
+batched separately by network and refreshed every 30 seconds for observed tickers. Search uses a
 300 ms debounce and a bounded one-minute cache. The host selects the most liquid
 usable pool, displays its source, and distinguishes stale data from unavailable
 prices. The checked time records the successful API read, not the last trade.
@@ -785,13 +811,20 @@ prices never enter action reducers or scene
 storage. The capability cannot be combined with `web`, `media`, `textEditor` or
 `worldEditor`. Custom definitions may reuse it with another emoji and state field;
 validation remains enforced across the sandbox and authoritative host.
-Requires SDK 0.3.4 and a host release supporting the market capability.
+SDK 0.3.5 additionally supports Ethereum mainnet tokens through `chain: 'ethereum'`
+and a lowercase, nonzero 40-hex-digit contract address. Omitting `chain` retains
+Solana token identities. `market: { kind: 'polymarket', field: 'market', action: 'select' }`
+selects prediction markets with an `id` and `question`; outcomes and live prices
+remain host data. `validGizmoPredictionMarket` validates those identities, and
+`validGizmoMarketSelection` checks saved selections against their declared provider.
+These additions require SDK 0.3.5 and the matching host release. Package and host
+activation are pending; existing Solana market support remains available in 0.3.4.
 
 ## Web content
 
 Developers declare a fixed
 `web` source on `ObjectDefinition`. A player cannot choose a URL or replace HTML
-through configuration. The old `ObjectView.web` API is rejected. Gems, wallets,
+through configuration. The old `ObjectView.web` API is rejected. Stones, wallets,
 account credentials and general game-service calls are not exposed.
 
 ### A developer-chosen website
@@ -1032,3 +1065,21 @@ supply arbitrary choices. The SDK validates bounded emoji syntax and the Scape
 host validates submitted selections against its current scene library. Authors
 must still validate their action payload and state. Changing a picture grants
 none of that emoji's gameplay behavior.
+
+### Polymarket prediction displays (host support required)
+
+Declare `market: { kind: 'polymarket', field: 'market', action: 'select' }` to use
+the host's public prediction-market picker and transient percentage display.
+The saved field must be `null` or a `GizmoPredictionMarket` containing a numeric
+string `id` and bounded `question`. The earlier local prototype’s optional
+`outcome` remains readable but is ignored and omitted from new selections. Validate it with
+`validGizmoPredictionMarket`; `validGizmoMarketSelection` validates either
+supported provider against its declaration. The action must require `editor`
+permission. Optional `displayField` names a saved `label`/`card` preference,
+using the same styled world preview and text fallback as the ticker. Omitted
+preferences retain text. Personal favourites remain host-owned. Private per-viewer
+Polymarket trading is a host wallet flow, never a shared definition action.
+
+Scape owns search, categories, network reads, prices and freshness. Definitions
+receive no provider credentials or arbitrary networking. This capability requires
+the FR-445 host/SDK implementation; adding it does not publish an SDK release.

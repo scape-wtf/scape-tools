@@ -39,7 +39,7 @@ validation and authoritative delivery; the HTML bridge only exposes `submit`.
 
 Click/tap to open. Escape asks Scape to dismiss the panel. Closing, backgrounding,
 navigating or changing worlds revokes the bridge. Installed iOS does not run
-embedded panels. There is no wallet or gem access.
+embedded panels. There is no wallet or stone access.
 
 Inline scripts are explicitly enabled with `interactive: true`. Network resources,
 fetch, forms, workers, nested frames and media remain blocked by host policy.

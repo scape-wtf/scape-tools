@@ -72,3 +72,30 @@ test('optional display field is bounded and old token-only state remains readabl
       () => new ObjectRegistry([{ ...definition, market: { ...definition.market, displayField } }]),
     );
 });
+
+test('Polymarket uses provider-specific identities and supports card declarations and rejects malformed imports', () => {
+  const prediction = { id: '123', question: 'Will it happen?' };
+  const market = { kind: 'polymarket', field: 'token', action: 'select' };
+  const registry = new ObjectRegistry([{ ...definition, market }]);
+  const instance = registry.create('📈', 'prediction-contract-one');
+  const selected = registry.act(
+    instance,
+    { name: 'select', payload: { token: prediction } },
+    context,
+  );
+  assert.equal(registry.validate(selected), true);
+  assert.equal(registry.validate({ ...selected, state: { token } }), false);
+  assert.throws(() => registry.act(instance, { name: 'select', payload: { token } }, context));
+  const cards = new ObjectRegistry([
+    { ...definition, market: { ...market, displayField: 'display' } },
+  ]);
+  assert.equal(
+    cards.validate({ ...selected, state: { token: prediction, display: 'card' } }),
+    true,
+  );
+  assert.equal(
+    cards.validate({ ...selected, state: { token: prediction, display: 'invalid' } }),
+    false,
+  );
+  assert.throws(() => new ObjectRegistry([{ ...definition, market, initial: () => ({ token }) }]));
+});

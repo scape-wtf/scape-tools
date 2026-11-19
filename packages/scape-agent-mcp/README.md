@@ -127,6 +127,11 @@ An existing scoped grant can optionally be supplied by the operator through
 
 ## Tools
 
+The game currency is **stones**. Observation fields `scene.gameFacts.gemsEnabled`
+and `scene.gameFacts.gemRefundHours`, and guide topic IDs `gems` and `gem-recovery`,
+keep their existing names for compatibility. Use stones in player-facing text;
+`scape_guide` accepts both current and previous currency names in queries.
+
 | Tool                   | Purpose                                                                                 |
 | ---------------------- | --------------------------------------------------------------------------------------- |
 | `scape_pair`           | Request a code for a named runner; owner approval is separate                           |

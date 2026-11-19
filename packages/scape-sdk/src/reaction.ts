@@ -8,6 +8,7 @@ import {
 } from './api.js';
 import { gizmoAudioError, type GizmoAudioCommand, type GizmoSounds } from './audio.js';
 import { gizmoLightingError, type GizmoLightingState } from './lighting.js';
+import { gizmoHapticError, type GizmoHaptic } from './haptics.js';
 import { resolveGizmoSounds } from './soundBank.js';
 
 /** Bounded, short-lived cosmetics anchored by the host to an accepted action. */
@@ -20,7 +21,7 @@ export interface GizmoFeedback {
   audioMode?: 'overlap' | 'replace';
   lighting?: GizmoLightingState;
   /** Only the initiating player receives this optional device feedback. */
-  haptic?: 'light' | 'heavy';
+  haptic?: GizmoHaptic;
   cameraShake?: { strength: number; durationMs: number };
   /** Restart the burst on this placed object, or overlap accepted bursts (default). */
   burstMode?: 'overlap' | 'replace';
@@ -152,8 +153,10 @@ export function gizmoFeedbackError(value: unknown, sounds: GizmoSounds): string 
     )
       return 'Feedback sounds must be finite and start during the effect';
   }
-  if (value.haptic !== undefined && !['light', 'heavy'].includes(String(value.haptic)))
-    return 'Invalid haptic';
+  if (value.haptic !== undefined) {
+    const error = gizmoHapticError(value.haptic, value.durationMs);
+    if (error) return error;
+  }
   if (value.lighting !== undefined) {
     const error = gizmoLightingError(value.lighting);
     if (error) return error;

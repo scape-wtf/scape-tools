@@ -232,7 +232,7 @@ export interface ObjectDefinition {
   web?: Omit<GizmoWebView, 'data'>;
   /** Host-rendered live media backed by a catalogue, with editor-only shared tuning. */
   media?: GizmoMedia;
-  /** Host-owned market picker and transient quotes; saved state holds a token reference. */
+  /** Host-owned market picker and transient quotes; state holds a token or market reference. */
   market?: GizmoMarket;
   /** Participant editing requires placement and build permission; placer-admin restricts editing to world administrators. Hosts may let administrators edit any creator’s items. */
   editPolicy?: 'placer' | 'placer-admin';

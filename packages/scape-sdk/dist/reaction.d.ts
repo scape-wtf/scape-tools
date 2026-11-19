@@ -1,6 +1,7 @@
 import { type ObjectAction, type ObjectDefinition } from './api.js';
 import { type GizmoAudioCommand, type GizmoSounds } from './audio.js';
 import { type GizmoLightingState } from './lighting.js';
+import { type GizmoHaptic } from './haptics.js';
 /** Bounded, short-lived cosmetics anchored by the host to an accepted action. */
 export interface GizmoFeedback {
     durationMs: number;
@@ -11,7 +12,7 @@ export interface GizmoFeedback {
     audioMode?: 'overlap' | 'replace';
     lighting?: GizmoLightingState;
     /** Only the initiating player receives this optional device feedback. */
-    haptic?: 'light' | 'heavy';
+    haptic?: GizmoHaptic;
     cameraShake?: {
         strength: number;
         durationMs: number;

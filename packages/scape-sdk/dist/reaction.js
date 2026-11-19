@@ -1,6 +1,7 @@
 import { exactKeys, jsonData, ObjectActionError, record, } from './api.js';
 import { gizmoAudioError } from './audio.js';
 import { gizmoLightingError } from './lighting.js';
+import { gizmoHapticError } from './haptics.js';
 import { resolveGizmoSounds } from './soundBank.js';
 export function validateGizmoInteractionFeedback(definition, sounds) {
     const entries = definition.interactionFeedback;
@@ -73,8 +74,11 @@ export function gizmoFeedbackError(value, sounds) {
         if (value.audio.some(c => c.delayMs >= Number(value.durationMs) || (c.kind === 'play' && c.loop)))
             return 'Feedback sounds must be finite and start during the effect';
     }
-    if (value.haptic !== undefined && !['light', 'heavy'].includes(String(value.haptic)))
-        return 'Invalid haptic';
+    if (value.haptic !== undefined) {
+        const error = gizmoHapticError(value.haptic, value.durationMs);
+        if (error)
+            return error;
+    }
     if (value.lighting !== undefined) {
         const error = gizmoLightingError(value.lighting);
         if (error)

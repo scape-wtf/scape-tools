@@ -10,7 +10,7 @@ import {
 
 /** Appearance belongs to each placed tile, independently of its catalog identity. */
 export interface WalkableTileState {
-  /** Older tiles saved an empty object; missing appearance uses the new default. */
+  /** Optional for older canonical tiles; blue identities require the operator migration. */
   emoji?: string;
 }
 
@@ -23,7 +23,6 @@ export const walkableTile = defineObject<WalkableTileState>({
   type: 'example.walkable-tile',
   version: 1,
   emoji: '🔳',
-  legacyEmojis: ['🟦'],
   label: 'Walkable tile',
   hint: 'a walkable floor tile with an emoji chosen by the world owner or moderators',
   initial: () => ({ emoji: '🔳' }),

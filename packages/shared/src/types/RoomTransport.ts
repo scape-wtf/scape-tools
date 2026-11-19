@@ -4,9 +4,10 @@ export const ROOM_PROTOCOL = 1;
 export const MAX_STATUS_TEXT_LENGTH = 320;
 export const CAPACITY = 100;
 export const GRID = { width: 64, height: 40 } as const;
-export const RECONNECT_MS = 15_000;
-/** Default visible stationary presence after an app/tab background transition. */
-export const AWAY_MS = 60_000;
+/** Default visible Away grace after the last authenticated player contact. */
+export const AWAY_MS = 5 * 60_000;
+/** Lost connections retain the same inactive display grace as backgrounding. */
+export const RECONNECT_MS = AWAY_MS;
 /** Upper bound for directory-configured Away reservations and cleanup grace. */
 export const MAX_AWAY_MS = 10 * 60_000;
 export const HEARTBEAT_MS = 10_000;
@@ -32,7 +33,7 @@ export interface Admission {
   profilePolicy?: { v: 1; locked: boolean; blocked: string[] };
   /** Directory-issued, room-scoped identity for restoring position; never public presence. */
   returnKey?: string;
-  /** Directory-configured reservation duration; clients cannot override it. */
+  /** Directory-configured presence grace after last contact; clients cannot override it. */
   awayMs?: number;
 }
 /** Signed scene geometry; never supplied by a player message. */
@@ -93,7 +94,7 @@ export type MovementPlayerWire = [id: string, seq: number, x: number, y: number,
 export type RoomMessage =
   | {
       type: 'welcome';
-      movementCodec?: 1;
+      movementCodec: 1;
       v: 1;
       self: string;
       revision: number;
@@ -121,8 +122,9 @@ export type RoomMessage =
     }
   | { type: 'pong'; now: number }
   | { type: 'lease'; expiresAt: number };
+/** Application commands after wire decoding; move is transmitted as a codec tuple. */
 export type ClientMessage =
-  | { type: 'authenticate'; token: string; movementCodec?: 1 }
+  | { type: 'authenticate'; token: string; movementCodec: 1 }
   | { type: 'renew'; token: string }
   | { type: 'move'; seq: number; x: number; y: number; teleported?: boolean; floor?: 0 | 1 }
   | { type: 'floor-travel'; seq: number; floor: 0 | 1 }

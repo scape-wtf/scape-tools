@@ -90,13 +90,23 @@ test('copying configuration preserves appearance without copying instance identi
   assert.notEqual(copy.id, original.id);
 });
 
-test('old blue tiles with empty saved state remain valid, configurable and copyable', () => {
-  const legacy = { id: 'walkable-legacy-instance', type: walkableTile.type, version: 1, state: {} };
-  assert.equal(registry.forEmoji('🟦'), walkableTile);
+test('BUG-396: migrated blue tiles keep blue appearance without reserving the ordinary blue emoji', () => {
+  const legacy = {
+    id: 'walkable-legacy-instance',
+    type: walkableTile.type,
+    version: 1,
+    state: { emoji: '🟦' },
+  };
+  assert.equal(registry.forEmoji('🟦'), undefined);
+  assert.equal(registry.create('🟦', 'ordinary-blue'), undefined);
   assert.equal(registry.validate(legacy), true);
-  assert.equal(walkableTile.view(legacy.state, context).fields[0].value, '🔳');
-  assert.equal(resolveGizmoSprite(walkableTile, legacy.state).layers[0].shapes[0].text, '🔳');
-  assert.deepEqual(registry.configuration(legacy).values, { emoji: '🔳' });
+  assert.equal(walkableTile.view(legacy.state, context).fields[0].value, '🟦');
+  assert.equal(resolveGizmoSprite(walkableTile, legacy.state).layers[0].shapes[0].text, '🟦');
+  assert.deepEqual(registry.configuration(legacy).values, { emoji: '🟦' });
   assert.deepEqual(registry.act(legacy, appearance('🌷'), context).state, { emoji: '🌷' });
-  assert.deepEqual(legacy.state, {}, 'reading or editing never mutates the old snapshot');
+  assert.deepEqual(
+    legacy.state,
+    { emoji: '🟦' },
+    'reading or editing never mutates the old snapshot',
+  );
 });

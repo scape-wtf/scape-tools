@@ -1,4 +1,4 @@
-import { validGizmoMarket, validGizmoMarketToken } from './market.js';
+import { validGizmoMarket, validGizmoMarketSelection } from './market.js';
 import {
   validGizmoConnections,
   validateGizmoConnections,
@@ -269,7 +269,7 @@ function validateDefinition(definition: ObjectDefinition): void {
         definition.textEditor ||
         definition.actions[market.action]?.permission !== 'editor' ||
         !record(state) ||
-        !validGizmoMarketToken(state[market.field]) ||
+        !validGizmoMarketSelection(market, state[market.field]) ||
         (market.displayField !== undefined &&
           state[market.displayField] !== undefined &&
           !['label', 'card'].includes(state[market.displayField] as string))
@@ -508,7 +508,7 @@ export class ObjectRegistry {
         definition.valid(value.state) &&
         (!definition.market ||
           (record(value.state) &&
-            validGizmoMarketToken(value.state[definition.market.field]) &&
+            validGizmoMarketSelection(definition.market, value.state[definition.market.field]) &&
             (!definition.market.displayField ||
               value.state[definition.market.displayField] === undefined ||
               ['label', 'card'].includes(

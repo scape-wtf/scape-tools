@@ -19,11 +19,16 @@ sprite recipe. `src/project.ts` exposes the project. Scape supplies the curated
 picker, authoritative permissions, rendering, movement, placement and removal.
 The example imports only `@scape-wtf/sdk`.
 
-The canonical identity is 🔳. `legacyEmojis: ['🟦']` retains old blue tile identities,
-and version 1 still accepts their empty saved state. Missing appearance displays
-🔳 without rewriting the saved scene. Copying resolves that missing configuration
-from the initial default; explicit saves store `{ emoji }`. Selected appearances
-never change the catalog identity, instance ID, walkability or conveyor component.
+The canonical identity is 🔳; 🟦 is an ordinary solid scene emoji. Choosing 🟦 in
+Configure keeps this gizmo walkable, with `{ emoji: '🟦' }` as its appearance.
+Earlier releases reserved 🟦 as a legacy identity. Before upgrading those installed
+releases, an operator must migrate only saved `example.walkable-tile` instances
+whose scene emoji is 🟦: set the scene emoji to 🔳 and preserve explicit appearance,
+or set missing appearance to 🟦. IDs, coordinates, floors and conveyor components
+stay unchanged; ordinary blue items are never converted. The host rejects an
+incompatible upgrade until this migration is complete. Apply the scene conversion
+and installed release update atomically. The previous configurable release can
+read this converted state; the original blue-only release cannot.
 
 Inside this example directory, run `yarn build`, `yarn test`, and `yarn dev`.
 See [Run an example](https://developer.scape.wtf/examples/gizmos/walkable-tile#run-this-example)
