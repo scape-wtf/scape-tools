@@ -10,6 +10,38 @@ const script = fileURLToPath(new URL('./cli.mjs', import.meta.url));
 const run = args =>
   spawnSync(process.execPath, [script, ...args], { encoding: 'utf8', timeout: 5000 });
 
+test('gizmo preview prints the public form and identifies actions missing from its initial state', async () => {
+  const { printParticipantPreview } = await import('./gizmo.mjs');
+  const lines = [];
+  const field = { id: 'color', kind: 'select', options: [{ value: 'blue', label: 'Blue' }] };
+  printParticipantPreview(
+    [
+      {
+        type: 'example.light',
+        title: 'Light',
+        instructions: 'Choose a color.',
+        items: [{ title: 'Current color', description: 'Red' }],
+        choices: [{ label: 'Set color', fields: [field], pressed: false, confirm: 'Apply color?' }],
+        missing: ['reset'],
+      },
+    ],
+    { line: (message, level) => lines.push([message, level]) },
+  );
+  assert.deepEqual(
+    lines.slice(1, -1).map(([message]) => message.trim()),
+    [
+      'example.light · Light',
+      'Choose a color.',
+      'Current color · Red',
+      'Set color (off)',
+      JSON.stringify(field),
+      'Apply color?',
+    ],
+  );
+  assert.match(lines.at(-1)[0], /initial state for reset/);
+  assert.equal(lines.at(-1)[1], 'warning');
+});
+
 test('help and argument errors work without loading compiler or MCP dependencies', async t => {
   const directory = await mkdtemp(path.join(tmpdir(), 'scape-cli-help-'));
   t.after(() => rm(directory, { recursive: true, force: true }));
@@ -53,7 +85,7 @@ test('namespaced initialization and its alias scaffold the same project without 
     const result = run([...prefix, destination]);
     assert.equal(result.status, 0, result.stderr);
     const manifest = JSON.parse(await readFile(path.join(destination, 'package.json'), 'utf8'));
-    assert.equal(manifest.dependencies['@scape-wtf/sdk'], '0.3.5');
+    assert.equal(manifest.dependencies['@scape-wtf/sdk'], '0.3.6');
     const cliManifest = JSON.parse(
       await readFile(new URL('./package.json', import.meta.url), 'utf8'),
     );

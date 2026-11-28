@@ -126,8 +126,10 @@ async function collectProfile({
   let avatar = { kind, emoji },
     assetSource;
   if (kind !== 'emoji') {
+    const limit = kind === 'glb' ? 4 * 1024 * 1024 : 512 * 1024;
+    const sizeLabel = kind === 'glb' ? '4 MiB' : '512 KiB';
     ui.line(
-      'Choose a PNG, JPEG, WebP or static GLB up to 512 KiB. Scape validates the artwork when connecting.',
+      `Choose a ${kind === 'glb' ? 'static GLB' : 'PNG, JPEG or WebP'} up to ${sizeLabel}. Scape validates the artwork when connecting.`,
       'muted',
     );
     assetSource = await ui.ask('Avatar file', {
@@ -142,9 +144,9 @@ async function collectProfile({
           throw new Error('Choose a file matching the selected appearance.');
         try {
           const info = await stat(path.resolve(v));
-          if (!info.isFile() || info.size > 512 * 1024) throw new Error();
+          if (!info.isFile() || info.size > limit) throw new Error();
         } catch {
-          throw new Error('Choose a readable file up to 512 KiB.');
+          throw new Error(`Choose a readable file up to ${sizeLabel}.`);
         }
       },
     });
@@ -162,7 +164,7 @@ async function collectProfile({
   ui.line('Use 0 for unlimited conversation requests. Provider charges still apply.', 'muted');
   const maxModelCalls = Number(
     await ui.ask('Maximum model requests per run', {
-      value: String(previous?.config.limits?.maxModelCalls ?? 200),
+      value: String(previous?.config.limits?.maxModelCalls ?? 0),
       validate: v => {
         if (!/^\d+$/.test(v) || Number(v) > 100000)
           throw new Error('Choose 0 for unlimited requests, or a whole number from 1 to 100000.');
@@ -398,6 +400,12 @@ export async function managedAgent(
             ? `World access  approved${access.room ? ` · ${access.room}` : ''}`
             : 'World access  expired or revoked; run scape agent login.',
         );
+        if (access.approved && access.availability) {
+          const { phase, lastSeen } = access.availability;
+          ui.line(
+            `Runner  ${phase.replace('_', ' ')}${lastSeen ? ' · last seen ' + new Date(lastSeen).toLocaleString() : ''}`,
+          );
+        }
       } else ui.line('World access  not paired; run scape agent login.');
       ui.line('Status checks do not enter the world or call your model.', 'muted');
       return;

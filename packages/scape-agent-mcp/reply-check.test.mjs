@@ -366,6 +366,60 @@ const cfg = () =>
     provider: { type: 'ollama', model: 'fixture' },
     limits: { maxToolRounds: 3, minTurnIntervalMs: 500 },
   });
+
+test('BUG-564: an enabled owner grant cannot be described as switched off without a chat request', async () => {
+  for (const granted of [true, false]) {
+    const player = { id: 'visitor', text: 'Yeah build something' };
+    const denied = 'My build access is switched off on my end.';
+    const corrected = 'Editing is enabled. The world owner can ask me directly in chat.';
+    const spoken = [];
+    let generations = 0;
+    const policy = createModelPolicy({
+      config: cfg(),
+      toolDefinitions: ['scape_speak', 'scape_world_work'].map(name => ({
+        name,
+        inputSchema: { type: 'object' },
+      })),
+      decision: {
+        available: true,
+        evaluate: async () => ({
+          grounding: { choice: 'supported' },
+          relevance: { choice: 'relevant' },
+        }),
+      },
+      fetchImpl: async (_, options) => {
+        const body = JSON.parse(options.body);
+        assert.ok(!body.tools.some(tool => tool.function.name === 'edit_from_chat'));
+        return reply('scape_speak', { text: ++generations === 1 ? denied : corrected });
+      },
+    });
+    await policy.onTurn(
+      {
+        events: [
+          { type: 'speech', player },
+          { type: 'social', conversationOnly: true },
+        ],
+      },
+      {
+        signal: new AbortController().signal,
+        observation: {
+          worldEditor: granted,
+          players: [player],
+          self: { x: 1, y: 1 },
+          scene: { objects: [], editCapabilities: { canPlace: false } },
+        },
+        tools: {
+          call: async (name, args) => {
+            assert.equal(name, 'scape_speak');
+            spoken.push(args.text);
+            return { ok: true };
+          },
+        },
+      },
+    );
+    assert.deepEqual(spoken, [granted ? corrected : denied]);
+  }
+});
 function fixture(check, overrides = {}) {
   const {
     draft = 'I arrived at the piano and played it.',
@@ -506,17 +560,13 @@ test('optional decision client reviews drafts without a second conversation-prov
       },
     },
     fetchImpl: async () => {
-      if (++generations === 1) return reply('scape_speak', { text: 'Hello' });
-      return new Response(
-        JSON.stringify({
-          choices: [{ finish_reason: 'stop', message: { role: 'assistant', content: 'Done' } }],
-        }),
-      );
+      generations++;
+      return reply('scape_speak', { text: 'Hello' });
     },
   });
   await policy.onTurn({ events: [] }, context);
   assert.equal(reviews, 1);
-  assert.equal(generations, 2);
+  assert.equal(generations, 1);
   assert.deepEqual(spoken, ['Hello']);
 });
 
@@ -687,6 +737,43 @@ test('BUG-175: review target follows fresh focused speech and distinguishes proa
       .message,
     undefined,
   );
+});
+
+test('arrival greetings yield to fresh player speech and do not publish unsolicited error replies', async () => {
+  for (const mode of [
+    'arrival-failure',
+    'new-speech',
+    'departed',
+    'fresh-arrival',
+    'direct-failure',
+  ]) {
+    let f;
+    f = fixture(
+      async () => {
+        if (mode.endsWith('failure')) throw new Error('Review unavailable');
+        if (mode === 'new-speech')
+          f.context.observation.players = [{ id: 'a', text: 'Hi Vert!', textRevision: 2 }];
+        if (mode === 'departed') f.context.observation.players = [];
+        return reply('agent_review_reply', { grounded: true, relevant: true });
+      },
+      { draft: 'Welcome!' },
+    );
+    const direct = mode === 'direct-failure';
+    const player = { id: 'a', text: direct ? 'Hi Vert!' : '', textRevision: 1 };
+    f.context.observation.players = [player];
+    const events = direct ? [{ type: 'speech', player }] : [{ type: 'social', greeting: 'a' }];
+    await f.policy.onTurn({ events }, f.context);
+    const published = f.calls.filter(c => c.name === 'scape_speak').map(c => c.args.text);
+    assert.deepEqual(
+      published,
+      direct
+        ? ['I’m having trouble replying right now. Please try again.']
+        : mode === 'fresh-arrival'
+          ? ['Welcome!']
+          : [],
+      mode,
+    );
+  }
 });
 
 test('BUG-175: review traces include the exact target, draft and verdict without changing accepted speech', async () => {
@@ -1111,5 +1198,230 @@ test('BUG-179: conversation-only perception cannot be bypassed with a world acti
   );
   assert.ok(offered.every(tools => !tools.includes('scape_interact')));
   assert.ok(offered.every(tools => tools.includes('scape_guide')));
+  assert.deepEqual(calls, ['scape_guide', 'scape_speak']);
+});
+
+test('BUG-531: a conversational classification preserves only the current owner bubble edit tool', async () => {
+  for (const eligible of [true, false]) {
+    const owner = {
+      id: 'owner',
+      text: 'Make a rainbow!',
+      editRequest: 'reviewed-bubble',
+    };
+    const player = eligible ? owner : { id: 'visitor', text: owner.text };
+    const calls = [];
+    const config = cfg();
+    config.behavior.checkReplies = false;
+    const policy = createModelPolicy({
+      config,
+      decision: { available: true },
+      toolDefinitions: ['scape_speak', 'scape_world_work'].map(name => ({
+        name,
+        inputSchema: { type: 'object' },
+      })),
+      fetchImpl: async (_, init) => {
+        const tools = JSON.parse(init.body).tools.map(t => t.function.name);
+        assert.equal(tools.includes('edit_from_chat'), eligible);
+        assert.equal(tools.includes('scape_world_work'), false);
+        return eligible
+          ? reply('edit_from_chat', {})
+          : reply('scape_speak', { text: 'Editing needs the world owner.' });
+      },
+    });
+    await policy.onTurn(
+      {
+        events: [
+          { type: 'speech', player },
+          { type: 'social', conversationOnly: true },
+        ],
+      },
+      {
+        signal: new AbortController().signal,
+        observation: { self: { x: 1, y: 1 }, players: eligible ? [owner] : [owner, player] },
+        tools: {
+          call: async (tool, args) => {
+            calls.push({ tool, args });
+            return { ok: true };
+          },
+        },
+      },
+    );
+    if (eligible)
+      assert.deepEqual(calls, [
+        { tool: 'scape_world_work', args: { action: 'from_chat', request: 'reviewed-bubble' } },
+      ]);
+    else assert.ok(calls.length && calls.every(c => c.tool === 'scape_speak'));
+  }
+});
+
+test('without JEV the conversation provider routes an owner request using only same-speaker context', async () => {
+  for (const intent of ['edit', 'other']) {
+    const config = cfg();
+    config.behavior.checkReplies = false;
+    const player = {
+      id: 'owner',
+      text: intent === 'edit' ? 'Try it again now' : 'What might it look like?',
+      editRequest: 'current-bubble',
+    };
+    const calls = [];
+    const policy = createModelPolicy({
+      config,
+      toolDefinitions: ['scape_speak', 'scape_world_work'].map(name => ({
+        name,
+        inputSchema: { type: 'object' },
+      })),
+      fetchImpl: async (_, init) => {
+        const request = JSON.parse(init.body);
+        const tools = request.tools.map(t => t.function.name);
+        if (tools.includes('classify_scenery_request')) {
+          const input = JSON.parse(request.messages.at(-1).content);
+          assert.equal(input.message, player.text);
+          assert.deepEqual(input.recent, [{ role: 'player', text: 'Make a mosaic.' }]);
+          return reply('classify_scenery_request', { intent });
+        }
+        assert.equal(intent, 'other');
+        assert.ok(!tools.includes('edit_from_chat'));
+        return reply('scape_speak', { text: 'Imagine a rippling blue mosaic.' });
+      },
+    });
+    await policy.onTurn(
+      {
+        events: [
+          { type: 'speech', player },
+          {
+            type: 'social',
+            focus: player.id,
+            conversationOnly: true,
+            history: [
+              { player: 'somebody-else', role: 'player', text: 'Add a door.' },
+              { player: player.id, role: 'player', text: 'Make a mosaic.' },
+            ],
+          },
+        ],
+      },
+      {
+        signal: new AbortController().signal,
+        observation: { self: { x: 1, y: 1 }, players: [player] },
+        tools: {
+          call: async (tool, args) => {
+            calls.push([tool, args]);
+            return { ok: true };
+          },
+        },
+      },
+    );
+    assert.deepEqual(
+      calls,
+      intent === 'edit'
+        ? [['scape_world_work', { action: 'from_chat', request: 'current-bubble' }]]
+        : [['scape_speak', { text: 'Imagine a rippling blue mosaic.' }]],
+    );
+  }
+});
+
+test('recall includes the active speaker’s preceding dialogue without mixing speakers or duplicating the question', () => {
+  const player = { id: 'one', text: 'Which thing got wet?' };
+  const target = replyTarget(
+    [
+      { type: 'speech', player },
+      {
+        type: 'social',
+        focus: 'one',
+        history: [
+          { role: 'player', player: 'two', text: 'My scarf was soaked.' },
+          { role: 'player', player: 'one', text: 'My journal got drenched.' },
+          { role: 'agent', player: 'one', text: 'That sounds rough.' },
+          { role: 'player', player: 'one', text: player.text },
+        ],
+      },
+    ],
+    { players: [player] },
+    'Scout',
+  );
+  assert.deepEqual(target.recentDialogue, [
+    { role: 'player', text: 'My journal got drenched.' },
+    { role: 'agent', text: 'That sounds rough.' },
+  ]);
+  assert.equal(reviewHistoryTurn(target, []).target.recentDialogue, undefined);
+});
+
+test('the conversation provider sees the immediate exchange when drafting a follow-up', async () => {
+  const config = cfg();
+  config.behavior.checkReplies = false;
+  const player = { id: 'speaker', text: 'What got wet?' };
+  let firstRequest;
+  const policy = createModelPolicy({
+    config,
+    toolDefinitions: [{ name: 'scape_speak', inputSchema: { type: 'object' } }],
+    fetchImpl: async (_, init) => {
+      if (firstRequest)
+        return Response.json({
+          choices: [{ finish_reason: 'stop', message: { role: 'assistant', content: '' } }],
+        });
+      firstRequest = JSON.parse(init.body);
+      return reply('scape_speak', { text: 'Your sketchbook.' });
+    },
+  });
+  await policy.onTurn(
+    {
+      events: [
+        { type: 'speech', player },
+        {
+          type: 'social',
+          focus: player.id,
+          history: [
+            { role: 'player', player: player.id, text: 'My sketchbook got wet.' },
+            { role: 'player', player: player.id, text: player.text },
+          ],
+        },
+      ],
+    },
+    {
+      observation: { self: { x: 1, y: 1 }, players: [player] },
+      signal: new AbortController().signal,
+      tools: { call: async () => ({ ok: true }) },
+    },
+  );
+  assert.deepEqual(JSON.parse(firstRequest.messages.at(-1).content), {
+    kind: 'current_speaker_dialogue',
+    recentDialogue: [{ role: 'player', text: 'My sketchbook got wet.' }],
+    message: player.text,
+  });
+});
+
+test('a game lookup alone never completes a player question silently', async () => {
+  const player = { id: 'p', text: 'How do I read a sign?' };
+  const calls = [];
+  const config = cfg();
+  config.behavior.checkReplies = false;
+  let requests = 0;
+  const policy = createModelPolicy({
+    config,
+    toolDefinitions: ['scape_guide', 'scape_speak'].map(name => ({
+      name,
+      inputSchema: { type: 'object' },
+    })),
+    fetchImpl: async () =>
+      ++requests === 1
+        ? Response.json({
+            choices: [{ finish_reason: 'stop', message: { role: 'assistant', content: 'Done' } }],
+          })
+        : reply('scape_speak', { text: 'Signs display player-authored text.' }),
+  });
+  await policy.onTurn(
+    { events: [{ type: 'speech', player }] },
+    {
+      observation: { players: [player] },
+      signal: new AbortController().signal,
+      tools: {
+        call: async name => {
+          calls.push(name);
+          return name === 'scape_guide'
+            ? { entries: [{ id: 'signs', text: 'Signs display player-authored text.' }] }
+            : { ok: true };
+        },
+      },
+    },
+  );
   assert.deepEqual(calls, ['scape_guide', 'scape_speak']);
 });

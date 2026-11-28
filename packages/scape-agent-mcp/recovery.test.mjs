@@ -233,11 +233,16 @@ test(
     let turns = 0,
       observations = 0,
       leaves = 0;
+    const reports = [];
     const initial = state('one');
     await runAgentSession({
       initialObservation: initial,
       tools: {
-        async call(name) {
+        async call(name, args) {
+          if (name === 'scape_world_status') {
+            reports.push(args.runnerState);
+            return {};
+          }
           if (name === 'scape_leave') {
             leaves++;
             return { ok: true };
@@ -257,6 +262,7 @@ test(
     });
     assert.equal(turns, 2);
     assert.equal(leaves, 1);
+    assert.deepEqual(reports, ['provider_trouble', 'online']);
   },
 );
 

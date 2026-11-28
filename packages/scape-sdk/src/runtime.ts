@@ -45,6 +45,8 @@ import {
   type ObjectDefinition,
   type ObjectInstance,
 } from './api.js';
+export * from './participantInteractions.js';
+
 export const OBJECT_STATE_BYTE_LIMIT = 32_768;
 /** Validate an opaque saved envelope without activating an uninstalled definition. */
 export function isObjectEnvelope(value: unknown): value is ObjectInstance {

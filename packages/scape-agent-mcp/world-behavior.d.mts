@@ -33,6 +33,7 @@ export const taskTool: typeof behaviorTool;
 export const behaviorInstructions: string;
 /** Supply the local behavior tool to your model; this wrapper handles it without exposing a new game endpoint. */
 export function createWorldBehavior(options: {
+  useVerifiedSkills?: boolean;
   onEvent?: (event: { type: string; [key: string]: unknown }) => void;
   onDiagnostic?: (event: string, fields: Record<string, unknown>) => void;
   config: AgentConfig;

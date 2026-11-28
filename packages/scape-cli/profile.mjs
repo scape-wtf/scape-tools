@@ -1,8 +1,14 @@
-import { mkdir, open, readFile, rename, unlink, lstat, chmod } from 'node:fs/promises';
+import { mkdir, open, rename, unlink, lstat, chmod } from 'node:fs/promises';
 import { constants } from 'node:fs';
 import { homedir } from 'node:os';
 import { randomUUID } from 'node:crypto';
 import path from 'node:path';
+import {
+  acquirePrivateProcessLock,
+  readPrivateProcessLock,
+  processAlive,
+} from '@scape-wtf/agent-mcp/process-lock';
+export { processAlive };
 
 export function profileDirectory(env = process.env) {
   return path.resolve(env.SCAPE_CLI_HOME || path.join(homedir(), '.scape'));
@@ -78,56 +84,31 @@ export async function readProfile(directory) {
     );
   return profile;
 }
-export function processAlive(pid) {
-  if (!Number.isSafeInteger(pid) || pid <= 0) return false;
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error) {
-    return error.code === 'EPERM';
-  }
+function lockError(error) {
+  return new Error(
+    error.code === 'process_lock_in_use'
+      ? 'This agent is already running or being configured. Stop that process before changing it.'
+      : error.code === 'process_lock_contended'
+        ? 'Another Scape command is updating this profile. Try again.'
+        : 'Cannot read the Scape process lock. Check agent.lock in the profile directory.',
+    { cause: error },
+  );
 }
+
 export async function runningProfile(directory) {
   try {
-    const lock = JSON.parse(await readFile(path.join(directory, 'agent.lock'), 'utf8'));
-    return processAlive(lock.pid) ? lock : undefined;
+    const owner = await readPrivateProcessLock(path.join(directory, 'agent.lock'));
+    return owner && processAlive(owner.pid) ? owner : undefined;
   } catch (error) {
-    if (error.code === 'ENOENT') return undefined;
-    throw new Error(
-      'Cannot read the Scape process lock. Check agent.lock in the profile directory.',
-    );
+    throw lockError(error);
   }
 }
+
 export async function lockProfile(directory) {
   await privateDirectory(directory);
-  const file = path.join(directory, 'agent.lock'),
-    id = randomUUID();
-  for (let attempt = 0; attempt < 2; attempt++) {
-    let handle;
-    try {
-      handle = await open(file, 'wx', 0o600);
-    } catch (error) {
-      if (error.code !== 'EEXIST') throw error;
-      if (await runningProfile(directory))
-        throw new Error(
-          'This agent is already running or being configured. Stop that process before changing it.',
-        );
-      await unlink(file).catch(error => {
-        if (error.code !== 'ENOENT') throw error;
-      });
-      continue;
-    }
-    try {
-      await handle.writeFile(JSON.stringify({ pid: process.pid, id }));
-    } finally {
-      await handle.close();
-    }
-    return async () => {
-      try {
-        const lock = JSON.parse(await readFile(file, 'utf8'));
-        if (lock.id === id) await unlink(file);
-      } catch {}
-    };
+  try {
+    return await acquirePrivateProcessLock(path.join(directory, 'agent.lock'));
+  } catch (error) {
+    throw lockError(error);
   }
-  throw new Error('Another Scape command is updating this profile. Try again.');
 }

@@ -16,12 +16,19 @@ export class ScapeAgent {
         name: string;
         expiresAt: number;
         editing: boolean;
+        availability?: { phase: string; lastSeen: number | null };
       }
   >;
   enter(): Promise<Observation>;
   observe(): Promise<Observation>;
   speak(text: string, id?: string): Promise<{ ok: true }>;
-  moveTo(x: number, y: number, floor?: 0 | 1, id?: string): Promise<{ operationId: string }>;
+  moveTo(
+    x: number,
+    y: number,
+    floor?: 0 | 1,
+    id?: string,
+    avoidObjects?: boolean,
+  ): Promise<{ operationId: string }>;
   stop(id?: string): Promise<{ ok: true }>;
   action(
     action: string,

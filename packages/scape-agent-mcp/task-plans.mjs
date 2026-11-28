@@ -1,3 +1,4 @@
+import { sceneGrid } from './scene-grid.mjs';
 import { GRID, AGENT_OBJECT_EMOJI } from './contracts.mjs';
 export const MAX_TASK_STEPS = 4096;
 const configSchema = {
@@ -25,7 +26,15 @@ export const taskStepSchema = {
   properties: {
     action: {
       type: 'string',
-      enum: ['visit', 'use', 'approach', 'express', 'place', 'build', 'maze', 'wait'],
+      enum: ['visit', 'use', 'approach', 'express', 'place', 'build', 'maze', 'wait', 'melody'],
+    },
+    notes: {
+      type: 'array',
+      minItems: 1,
+      maxItems: 128,
+      items: { type: 'string' },
+      description:
+        'melody: ordered pitches on visible piano keys, e.g. ["C4","E4","C4"]. Each occurrence is a separate physical key entry.',
     },
     width: {
       type: 'integer',
@@ -51,10 +60,20 @@ export const taskStepSchema = {
       type: 'string',
       maxLength: 120,
       description:
-        'Observed object ID for visit/use; player ID for approach; registered expression for express.',
+        'visit stops beside an object. use enters a movement tile (piano, conveyor, pad, portal) or operates an offered control. To ride a route, use its starting tile once. A wait beside a belt does not board it. approach takes a player ID; express takes an expression.',
     },
-    x: { type: 'integer', minimum: 0, maximum: GRID.width - 1 },
-    y: { type: 'integer', minimum: 0, maximum: GRID.height - 1 },
+    choice: {
+      type: 'string',
+      pattern: '^[a-f0-9]{64}$',
+      description: 'For a gizmo use, pass the choice from scape_inspect_gizmo.',
+    },
+    values: { type: 'object', description: 'Supply the inputs listed for that choice.' },
+    confirmed: {
+      type: 'boolean',
+      description: 'Set only after reviewing the offered confirmation.',
+    },
+    x: { type: 'integer', minimum: Number.MIN_SAFE_INTEGER, maximum: Number.MAX_SAFE_INTEGER },
+    y: { type: 'integer', minimum: Number.MIN_SAFE_INTEGER, maximum: Number.MAX_SAFE_INTEGER },
     floor: { type: 'integer', enum: [0, 1] },
     ...tile,
     rows: {
@@ -132,10 +151,15 @@ function mazeLayout(step, state, planned) {
     throw invalidPlan(
       'Maze width/height must be odd integers within 5..61 and 5..37. Use the current floor, optional emoji/seed and x/y, or omit both coordinates to find space.',
     );
+  const grid = sceneGrid(state.scene);
   let { x, y } = step;
   const blocked = (state.scene?.blocked ?? [])
-    .filter(cell => integer(cell, 0, GRID.width * GRID.height - 1))
-    .map(cell => ({ x: cell % GRID.width, y: Math.floor(cell / GRID.width), floor }));
+    .filter(cell => integer(cell, 0, grid.width * grid.height - 1))
+    .map(cell => ({
+      x: grid.minX + (cell % grid.width),
+      y: grid.minY + Math.floor(cell / grid.width),
+      floor,
+    }));
   const occupied = [
     ...(state.scene?.objects ?? []),
     ...blocked,
@@ -158,8 +182,8 @@ function mazeLayout(step, state, planned) {
   };
   if (x === undefined && y === undefined) {
     const candidates = [];
-    for (let cy = 1; cy + height < GRID.height; cy++)
-      for (let cx = 1; cx + width < GRID.width; cx++) {
+    for (let cy = grid.minY + 1; cy + height < grid.bottom; cy++)
+      for (let cx = grid.minX + 1; cx + width < grid.right; cx++) {
         if (clear(cx, cy))
           candidates.push({
             x: cx,
@@ -176,9 +200,12 @@ function mazeLayout(step, state, planned) {
       );
     ({ x, y } = candidates[0]);
   }
-  if (!integer(x, 1, GRID.width - width - 1) || !integer(y, 1, GRID.height - height - 1))
+  if (
+    !integer(x, grid.minX + 1, grid.right - width - 1) ||
+    !integer(y, grid.minY + 1, grid.bottom - height - 1)
+  )
     throw invalidPlan(
-      'Maze origin and dimensions must fit the 64 by 40 grid with a one-cell exterior margin for its openings. Omit x and y together for automatic placement.',
+      'Maze origin and dimensions must fit the observed grid with a one-cell exterior margin for its openings. Omit x and y together for automatic placement.',
     );
   if (!clear(x, y))
     throw invalidPlan(
@@ -223,6 +250,8 @@ function mazeLayout(step, state, planned) {
 
 /** Compile data, never code. Validate the entire plan before admitting any work. */
 export function compileTask(steps, state, catalog) {
+  const grid = sceneGrid(state.scene);
+  const blocked = new Set(state.scene?.blocked ?? []);
   if (
     !Array.isArray(steps) ||
     !steps.length ||
@@ -246,8 +275,8 @@ export function compileTask(steps, state, catalog) {
         code: 'editing_not_granted',
       });
     if (
-      !integer(step.x, 0, GRID.width - 1) ||
-      !integer(step.y, 0, GRID.height - 1) ||
+      !integer(step.x, grid.minX, grid.right - 1) ||
+      !integer(step.y, grid.minY, grid.bottom - 1) ||
       step.floor !== state.self?.floor ||
       !validTile(step)
     )
@@ -268,6 +297,7 @@ export function compileTask(steps, state, catalog) {
     const key = `${step.floor}:${step.x}:${step.y}`;
     if (
       cells.has(key) ||
+      blocked.has(grid.index(step.x, step.y)) ||
       state.scene.objects.some(o => o.x === step.x && o.y === step.y && o.floor === step.floor)
     )
       throw Object.assign(
@@ -288,6 +318,40 @@ export function compileTask(steps, state, catalog) {
   };
   for (let step of steps) {
     if (!object(step)) throw invalidPlan();
+    if (step.action === 'melody') {
+      if (
+        !only(step, ['action', 'notes']) ||
+        !Array.isArray(step.notes) ||
+        !step.notes.length ||
+        step.notes.length > 128
+      )
+        throw invalidPlan('A melody needs one to 128 note names.');
+      let from = state.self;
+      for (const note of step.notes) {
+        const keys = (state.scene?.objects ?? []).filter(
+          o =>
+            o.emoji === '🎹' &&
+            o.id &&
+            (o.floor ?? 0) === state.self?.floor &&
+            typeof note === 'string' &&
+            (o.pianoNote ?? 'C4') === note,
+        );
+        const key = keys.sort(
+          (a, b) =>
+            Math.abs(a.x - from.x) +
+            Math.abs(a.y - from.y) -
+            Math.abs(b.x - from.x) -
+            Math.abs(b.y - from.y),
+        )[0];
+        if (!key)
+          throw invalidPlan(
+            'The requested pitch is missing from the observed keyboard. Check the visible piano notes before performing.',
+          );
+        add({ action: 'use', target: key.id });
+        from = key;
+      }
+      continue;
+    }
     if (step.action === 'maze') step = mazeLayout(step, state, cells);
     if (step.action === 'place') {
       if (!only(step, ['action', 'x', 'y', 'floor', 'emoji', 'objectConfig'])) throw invalidPlan();
@@ -299,8 +363,8 @@ export function compileTask(steps, state, catalog) {
         );
       if (
         !only(step, ['action', 'x', 'y', 'floor', 'rows', 'palette']) ||
-        !integer(step.x, 0, GRID.width - 1) ||
-        !integer(step.y, 0, GRID.height - 1) ||
+        !integer(step.x, grid.minX, grid.right - 1) ||
+        !integer(step.y, grid.minY, grid.bottom - 1) ||
         step.floor !== state.self?.floor ||
         !Array.isArray(step.rows) ||
         !step.rows.length ||
@@ -333,9 +397,14 @@ export function compileTask(steps, state, catalog) {
       }
       if (typeof step.rows[0] !== 'string') throw invalidPlan('Build rows must be strings.');
       const width = step.rows[0].length;
-      if (!width || step.x + width > GRID.width || step.y + step.rows.length > GRID.height)
+      if (
+        !width ||
+        width > GRID.width ||
+        step.x + width > grid.right ||
+        step.y + step.rows.length > grid.bottom
+      )
         throw invalidPlan(
-          `The layout must fit inside the ${GRID.width} by ${GRID.height} grid: x + row width <= ${GRID.width}, y + row count <= ${GRID.height}. Move the origin or resize the complete layout.`,
+          `The layout must fit inside the ${grid.width} by ${grid.height} grid: x + row width <= ${grid.right}, y + row count <= ${grid.bottom}. Move the origin or resize the complete layout.`,
         );
       for (const [dy, row] of step.rows.entries()) {
         if (typeof row !== 'string' || row.length !== width)
@@ -362,8 +431,22 @@ export function compileTask(steps, state, catalog) {
         )
           throw invalidPlan();
       } else {
+        const gizmo = step.action === 'use' && step.choice !== undefined;
         if (
-          !only(step, ['action', 'target', 'repeat']) ||
+          gizmo &&
+          (typeof step.choice !== 'string' ||
+            !/^[a-f0-9]{64}$/.test(step.choice) ||
+            (step.values !== undefined && !object(step.values)) ||
+            (step.confirmed !== undefined && typeof step.confirmed !== 'boolean'))
+        )
+          throw invalidPlan();
+        if (
+          !only(
+            step,
+            gizmo
+              ? ['action', 'target', 'choice', 'values', 'confirmed']
+              : ['action', 'target', 'repeat'],
+          ) ||
           typeof step.target !== 'string' ||
           step.target.length > 120
         )

@@ -35,7 +35,8 @@ export async function runAgentPresence({
         return {
           ...policy,
           onObservation(state, events, ctx) {
-            if ((state.roster ?? state.players).length) lastOccupied = now();
+            if (state.worldWorkPending || (state.roster ?? state.players).length)
+              lastOccupied = now();
             if (now() - lastOccupied >= sleepAfterMs) {
               sleeping = true;
               context.stop();
@@ -49,9 +50,13 @@ export async function runAgentPresence({
     if (!sleeping || signal.aborted) return;
     onState('sleeping');
     do {
-      await wait(wakeIntervalMs, undefined, { signal });
-      const status = await tools.call('scape_world_status', {}, { signal });
+      const status = await tools.call(
+        'scape_world_status',
+        { runnerState: 'sleeping' },
+        { signal },
+      );
       if (Number(status.potentialParticipants) > 0) break;
+      await wait(wakeIntervalMs, undefined, { signal });
     } while (!signal.aborted);
     signal.throwIfAborted();
     onState('connecting');

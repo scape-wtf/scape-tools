@@ -6,6 +6,7 @@ import {
   actionButtonIcon,
   validObjectView,
 } from '../dist/index.js';
+import { participantInteractions } from '../dist/runtime.js';
 
 const view = () => ({
   title: 'Choices',
@@ -264,4 +265,46 @@ test('tab toggles require pressed state and no fields, and support editor action
   assert.equal(validObjectView(make({ pressed: undefined })), false);
   assert.equal(validObjectView(make({ fields: ['display'] })), false);
   assert.equal(validObjectView(make({ icon: 'arbitrary' })), false);
+});
+
+test('participant forms filter locks, permissions, preview controls and room-restricted web forms', () => {
+  const control = (id, extra = {}) => ({
+    id,
+    label: id,
+    action: { name: id, payload: {} },
+    ...extra,
+  });
+  const definition = {
+    label: 'Letters',
+    hint: 'Post a letter',
+    actions: Object.fromEntries(
+      ['post', 'locked', 'disabled', 'preview', 'moderate', 'send'].map(id => [
+        id,
+        { permission: id === 'moderate' ? 'editor' : 'participant' },
+      ]),
+    ),
+    web: { actions: ['post'], rooms: { allow: ['home'] } },
+    view: (_, viewer) => {
+      assert.equal(viewer.canEdit, false);
+      return {
+        title: 'Letters',
+        description: '',
+        controls: [
+          control('locked'),
+          control('disabled', { disabled: true }),
+          control('preview', { kind: 'preview' }),
+          control('moderate'),
+        ],
+        webForm: { description: 'Write a letter', controls: [control('post'), control('send')] },
+      };
+    },
+  };
+  const inspect = room =>
+    participantInteractions(definition, {}, 'reader', new Set(['locked']), room).choices;
+  assert.deepEqual(
+    inspect('home').map(choice => choice.id),
+    ['web:post'],
+  );
+  assert.deepEqual(inspect('elsewhere'), []);
+  assert.equal(validObjectView({ ...view(), webForm: { controls: 'invalid' } }), false);
 });

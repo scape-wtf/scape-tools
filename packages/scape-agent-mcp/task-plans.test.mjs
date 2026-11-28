@@ -234,3 +234,15 @@ test('FR-181: palette expansion is bounded before cloning oversized configuratio
     compileTask([build({ rows: Array(39).fill('#'.repeat(64)), palette })], state),
   );
 });
+
+test('build layouts respect the signed observation window and its unowned cells', () => {
+  const scene = {
+    ...state.scene,
+    grid: { minX: -32, minY: 80, width: 64, height: 40 },
+    blocked: [0],
+  };
+  const compile = (x, y) => compileTask([build({ x, y })], { ...state, scene });
+  assert.equal(compile(-30, 80)[0].x, -30);
+  assert.throws(() => compile(-32, 80), /occupied/);
+  assert.throws(() => compile(31, 80), /fit inside/);
+});

@@ -32,7 +32,7 @@ export interface AgentConfig {
     maxToolRounds: number;
     maxOutputTokens: number;
     historyTurns: number;
-    /** Per-process request ceiling; 0 means unlimited. Default 200. */
+    /** Optional per-process request ceiling. Defaults to 0 (unlimited). */
     maxModelCalls: number;
     minTurnIntervalMs: number;
   };
@@ -52,12 +52,26 @@ export function runAgent(options: {
   origin: string;
   signal?: AbortSignal;
   log?: (message: string) => void;
+  embeddedMcp?: boolean;
   config?: unknown;
   apiKey?: string;
   decisionApiKey?: string;
   token?: string;
+  useVerifiedSkills?: boolean;
   assetDirectory?: string;
   memoryDirectory?: string;
+  /** Ephemeral last published exchange for the current speaker in this granted world. */
+  conversationHandoff?: {
+    read(
+      speaker: string,
+      signal: AbortSignal,
+    ): Promise<{ question: string; answer: string } | null>;
+    write(
+      speaker: string,
+      exchange: { question: string; answer: string },
+      signal: AbortSignal,
+    ): Promise<void>;
+  };
   onState?: (state: string) => void;
   /** Local dashboard events; never includes credentials or private model drafts. */
   onEvent?: (event: { type: string; [key: string]: unknown }) => void;
@@ -71,10 +85,12 @@ export function runAgent(options: {
       | undefined,
   ) => void;
 }): Promise<void>;
-export function checkAgentAccess(options: {
-  origin: string;
-  token: string;
-}): Promise<{ approved: boolean; expired?: boolean; room?: string }>;
+export function checkAgentAccess(options: { origin: string; token: string }): Promise<{
+  approved: boolean;
+  expired?: boolean;
+  room?: string;
+  availability?: { phase: string; lastSeen: number | null };
+}>;
 export function pairAgent(options: {
   origin: string;
   name: string;

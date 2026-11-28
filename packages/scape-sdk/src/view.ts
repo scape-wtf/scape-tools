@@ -10,6 +10,15 @@ import {
 
 /** The same bounded view contract is used for bundled and uploaded definitions. */
 export function validObjectView(value: unknown): value is ObjectView {
+  if (record(value) && value.webForm !== undefined) {
+    const form = value.webForm;
+    if (
+      !record(form) ||
+      !exactKeys(form, ['description', 'fields', 'controls']) ||
+      !validObjectView({ ...form, title: '' })
+    )
+      return false;
+  }
   if (
     !record(value) ||
     Object.hasOwn(value, 'web') ||

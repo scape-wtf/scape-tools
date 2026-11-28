@@ -1,6 +1,7 @@
 import { mkdir, lstat, open } from 'node:fs/promises';
 import { constants } from 'node:fs';
 import path from 'node:path';
+import { acquirePrivateProcessLock } from './process-lock.mjs';
 
 const limit = 1024 * 1024;
 /** Explicit opt-in: private, bounded local diagnostic content, never a provider upload. */
@@ -8,6 +9,9 @@ export async function openReplyTrace({ directory, secrets = [], log = () => {} }
   const folder = path.join(directory, '.scape-traces');
   const file = path.join(folder, 'replies.jsonl');
   let handle,
+    release,
+    closing,
+    closed = false,
     disabled = false,
     size = 0,
     queue = Promise.resolve();
@@ -23,6 +27,13 @@ export async function openReplyTrace({ directory, secrets = [], log = () => {} }
       );
     disabled = true;
   };
+  const cleanup = async () => {
+    const currentHandle = handle,
+      currentRelease = release;
+    handle = release = undefined;
+    await currentHandle?.close().catch(() => {});
+    await currentRelease?.().catch(() => {});
+  };
   try {
     if (process.platform === 'win32') throw new Error();
     await mkdir(folder, { recursive: true, mode: 0o700 });
@@ -34,6 +45,7 @@ export async function openReplyTrace({ directory, secrets = [], log = () => {} }
       parent.mode & 0o077
     )
       throw new Error();
+    release = await acquirePrivateProcessLock(path.join(folder, 'writer.lock'));
     handle = await open(
       file,
       constants.O_WRONLY | constants.O_CREAT | constants.O_APPEND | constants.O_NOFOLLOW,
@@ -47,8 +59,7 @@ export async function openReplyTrace({ directory, secrets = [], log = () => {} }
       `Private reply tracing enabled · ${JSON.stringify(file)} · includes dialogue and drafts; review before sharing.`,
     );
   } catch {
-    await handle?.close().catch(() => {});
-    handle = undefined;
+    await cleanup();
     disable();
   }
   const scrub = text =>
@@ -58,6 +69,7 @@ export async function openReplyTrace({ directory, secrets = [], log = () => {} }
       .reduce((value, secret) => value.split(secret).join('[redacted]'), text);
   return {
     write(record) {
+      if (closed) return queue;
       queue = queue.then(async () => {
         if (disabled || !handle) return;
         try {
@@ -72,20 +84,22 @@ export async function openReplyTrace({ directory, secrets = [], log = () => {} }
           const bytes = Buffer.byteLength(line);
           if (size + bytes > limit) {
             disable();
+            await cleanup();
             return;
           }
           await handle.writeFile(line);
           size += bytes;
         } catch {
           disable();
+          await cleanup();
         }
       });
       return queue;
     },
-    async close() {
-      await queue;
-      await handle?.close().catch(() => {});
-      handle = undefined;
+    close() {
+      closed = true;
+      closing ??= queue.then(cleanup);
+      return closing;
     },
   };
 }

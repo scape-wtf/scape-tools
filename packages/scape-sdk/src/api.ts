@@ -171,6 +171,8 @@ export interface ObjectView {
   rows?: ObjectViewRow[];
   /** Explicitly public data sent to the definition's opt-in web bridge. Never include credentials. */
   webData?: Record<string, unknown>;
+  /** Accessible equivalent of an embedded web form. Controls bind only to declared web actions. */
+  webForm?: Pick<ObjectView, 'description' | 'fields' | 'controls'>;
   /** Visible panel title. */
   title: string;
   /** Supporting description for the current state or controls. */

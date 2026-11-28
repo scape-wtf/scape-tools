@@ -34,6 +34,33 @@ const deferred = () => {
   return { promise, resolve };
 };
 
+test('witnessed gizmo events keep their order across polls without replaying arrival or retired observations', () => {
+  const tracker = new AgentActivity();
+  const interaction = sequence => ({
+    sequence,
+    at: 1000 + sequence,
+    actor: 'visitor',
+    kind: 'step',
+    x: 2,
+    y: 1,
+    floor: 0,
+    emoji: '🎹',
+    note: ['C4', 'G4', 'B3'][sequence - 1],
+  });
+  const poll = (...ids) =>
+    tracker
+      .update({ ...state(), gizmoActivity: ids.map(interaction) })
+      .filter(e => e.type === 'gizmo');
+  assert.deepEqual(poll(1), []);
+  assert.deepEqual(
+    poll(1, 2, 3).map(e => e.interaction.note),
+    ['G4', 'B3'],
+  );
+  assert.deepEqual(poll(2, 3), []);
+  assert.deepEqual(poll(), []);
+  assert.deepEqual(poll(3), []);
+});
+
 test('thinking dots survive processing, preserve replies and clear only when no reply was published', async () => {
   for (const published of [false, true]) {
     const f = fixture(),
@@ -474,12 +501,16 @@ test('interrupting a decision preserves presence, serializes its replacement and
 });
 
 test('editing denials keep presence alive while revoked access still stops it', async () => {
-  for (const code of ['edit_forbidden', 'editing_not_granted', 'access_revoked']) {
+  for (const [tool, code] of [
+    ['scape_remove_object', 'edit_forbidden'],
+    ['scape_remove_object', 'editing_not_granted'],
+    ['scape_world_work', 'editing_not_granted'],
+    ['scape_world_work', 'access_revoked'],
+  ]) {
     const f = fixture();
     const call = f.tools.call;
     f.tools.call = async (name, args, options) => {
-      if (name === 'scape_remove_object')
-        throw Object.assign(new Error(code), { code, status: 403 });
+      if (name === tool) throw Object.assign(new Error(code), { code, status: 403 });
       return call(name, args, options);
     };
     let after;
@@ -488,10 +519,7 @@ test('editing denials keep presence alive while revoked access still stops it', 
       initialObservation: state(),
       createAgent: () => ({
         async onTurn(_, context) {
-          await assert.rejects(
-            context.tools.call('scape_remove_object', { target: 'a'.repeat(64) }),
-            { code },
-          );
+          await assert.rejects(context.tools.call(tool, { target: 'a'.repeat(64) }), { code });
           after = context.signal.aborted;
           context.stop();
         },
@@ -501,4 +529,61 @@ test('editing denials keep presence alive while revoked access still stops it', 
     else await running;
     assert.equal(after, code === 'access_revoked');
   }
+});
+
+test('activity updates preserve speech and late completions cannot overwrite new work or revive a quiet label', async () => {
+  const f = fixture(),
+    initial = state();
+  initial.limits.agentActivity = true;
+  f.observation = initial;
+  const finished = deferred();
+  const session = runAgentSession({
+    tools: f.tools,
+    initialObservation: initial,
+    createAgent: () => ({
+      async onTurn(_, ctx) {
+        try {
+          await ctx.tools.call('scape_speak', { text: 'Previous reply' });
+          await ctx.setThinking(true);
+          const work = ctx.openActivity('work');
+          await work.update('commons');
+          await ctx.setThinking(false);
+          const next = ctx.openActivity('work');
+          await next.update('inspecting');
+          await work.close();
+          await next.update('mosaic');
+          await ctx.clearActivities();
+          await next.update('building');
+          assert.deepEqual(
+            f.calls.filter(c => c.name === 'scape_activity').map(c => c.args.activity),
+            ['thinking', 'commons', 'inspecting', 'mosaic', ''],
+          );
+          assert.deepEqual(
+            f.calls.filter(c => c.name === 'scape_speak').map(c => c.args.text),
+            ['Previous reply'],
+          );
+          finished.resolve();
+        } finally {
+          ctx.stop();
+        }
+      },
+    }),
+  });
+  await session;
+  await finished.promise;
+});
+
+test('addressed messages survive the initial snapshot and repeat text has independent delivery identity', () => {
+  const activity = new AgentActivity();
+  const first = state(1, 'How are you?');
+  const observed = value => activity.update(value).filter(event => event.type === 'speech');
+  first.players[0].directedMessage = 'one';
+  assert.equal(observed(first).length, 1);
+  assert.equal(observed(first).length, 0);
+  assert.equal(observed({ ...first, players: [] }).length, 0);
+  assert.equal(observed(first).length, 0);
+  assert.equal(
+    observed({ ...first, players: [{ ...first.players[0], directedMessage: 'two' }] }).length,
+    1,
+  );
 });

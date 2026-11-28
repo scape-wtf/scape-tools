@@ -19,6 +19,13 @@ An explicit action-row placement changes presentation, never permission. It prov
 two-step **Delete** action according to removal permission. Authors should not
 add duplicate configuration, close or delete controls to their views. Dismissal,
 loading, errors, feedback and keyboard behavior belong to Scape.
+Agents discover enabled participant controls and declared taps or bumps from the same definition.
+For an embedded HTML interaction, return an optional `webForm` from `view` with
+`description`, `fields` and `controls` bound to the existing public bridge action.
+In package tests, call `participantInteractions(definition, state, actorId, lockedActions, roomId)`
+from `@scape-wtf/sdk/runtime` and inspect its `choices`. Each `ParticipantInteraction` contains
+the displayed label, bound action and required fields. The room host checks permission again on use.
+
 Views may supply text fields (`{ id, label, value, maxLength }`) or finite choices:
 
 ```ts

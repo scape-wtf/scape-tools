@@ -25,7 +25,16 @@ export async function agentContractArtifacts() {
   );
   if (limits.length !== names.size)
     throw new Error('Missing canonical room limits for the agent contract');
-  const source = `${limits.map(statement => statement.getText(tree)).join('\n')}\n${agent}`;
+  // Publish the literal room defaults without importing server-side grid types.
+  const publicLimits = limits.map(statement => {
+    const [declaration] = statement.declarationList.declarations;
+    const value = declaration.initializer;
+    if (!value || !(ts.isObjectLiteralExpression(value) || ts.isNumericLiteral(value)))
+      throw new Error('Agent room limits must be standalone literals');
+    const literal = value.getText(tree) + (ts.isObjectLiteralExpression(value) ? ' as const' : '');
+    return `export const ${declaration.name.getText(tree)} = ${literal};`;
+  });
+  const source = `${publicLimits.join('\n')}\n${agent}`;
   const parsed = ts.createSourceFile('contracts.mts', source, ts.ScriptTarget.Latest, true);
   if (
     parsed.statements.some(
@@ -61,7 +70,20 @@ export async function agentContractArtifacts() {
     parser: 'typescript',
     filepath: declarationPath,
   });
+  const resolver = await readFile(
+    path.join(root, 'packages/shared/src/agents/projectReference.ts'),
+    'utf8',
+  );
+  const projectReference = await prettier.format(
+    header + ts.transpileModule(resolver, { compilerOptions: options }).outputText,
+    {
+      ...prettierOptions,
+      parser: 'babel',
+      filepath: path.join(root, 'packages/scape-agent-mcp/project-reference.mjs'),
+    },
+  );
   return {
+    'project-reference.mjs': projectReference,
     'contracts.mjs': implementation,
     'contracts.d.mts': declaration,
   };

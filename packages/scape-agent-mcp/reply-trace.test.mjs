@@ -81,6 +81,131 @@ test(
 );
 
 test(
+  'BUG-575: competing reply trace writers cannot exceed the shared file limit',
+  { skip: process.platform === 'win32' },
+  async t => {
+    const { directory, file } = await fixture(t);
+    const messages = [];
+    const first = await openReplyTrace({ directory });
+    const second = await openReplyTrace({ directory, log: message => messages.push(message) });
+    t.after(() => Promise.all([first.close(), second.close()]));
+    await first.write({ draft: 'a'.repeat(700000) });
+    await second.write({ draft: 'b'.repeat(700000) });
+    assert.ok((await stat(file)).size <= 1024 * 1024);
+    assert.equal(messages.filter(message => message.includes('unavailable or full')).length, 1);
+    assert.equal((await readFile(file, 'utf8')).trim().split('\n').length, 1);
+  },
+);
+
+test(
+  'BUG-575: simultaneous opens admit one writer and closing the loser preserves ownership',
+  { skip: process.platform === 'win32' },
+  async t => {
+    const { directory, file } = await fixture(t);
+    const logs = [[], []];
+    const traces = await Promise.all(
+      logs.map(messages => openReplyTrace({ directory, log: message => messages.push(message) })),
+    );
+    t.after(() => Promise.all(traces.map(trace => trace.close())));
+    const winner = logs.findIndex(messages =>
+      messages.some(message => message.includes('enabled')),
+    );
+    assert.notEqual(winner, -1);
+    assert.equal(
+      logs.filter(messages => messages.some(message => message.includes('enabled'))).length,
+      1,
+    );
+    await traces[1 - winner].close();
+    const competitor = await openReplyTrace({ directory });
+    await competitor.write({ draft: 'must not write' });
+    await competitor.close();
+    await traces[winner].write({ draft: 'winner' });
+    assert.deepEqual(
+      (await readFile(file, 'utf8'))
+        .trim()
+        .split('\n')
+        .map(line => JSON.parse(line).draft),
+      ['winner'],
+    );
+  },
+);
+
+test(
+  'BUG-575: close drains accepted writes, rejects late writes and permits reopening',
+  { skip: process.platform === 'win32' },
+  async t => {
+    const { directory, file } = await fixture(t);
+    const trace = await openReplyTrace({ directory });
+    const writes = [trace.write({ draft: 'first' }), trace.write({ draft: 'second' })];
+    const closing = trace.close();
+    await trace.write({ draft: 'too late' });
+    await Promise.all([...writes, closing, trace.close()]);
+    const next = await openReplyTrace({ directory });
+    await next.write({ draft: 'reopened' });
+    await trace.close();
+    const blocked = await openReplyTrace({ directory });
+    await blocked.write({ draft: 'must not write' });
+    await blocked.close();
+    await next.close();
+    assert.deepEqual(
+      (await readFile(file, 'utf8'))
+        .trim()
+        .split('\n')
+        .map(line => JSON.parse(line).draft),
+      ['first', 'second', 'reopened'],
+    );
+  },
+);
+
+test(
+  'BUG-575: failed opens release ownership and preserve existing trace content',
+  { skip: process.platform === 'win32' },
+  async t => {
+    const { directory, folder, file } = await fixture(t);
+    await mkdir(folder, { mode: 0o700 });
+    const original = path.join(directory, 'original');
+    await writeFile(original, 'unchanged', { mode: 0o600 });
+    await symlink(original, file);
+    const failed = await openReplyTrace({ directory });
+    await failed.write({ draft: 'must not write' });
+    assert.equal(await readFile(original, 'utf8'), 'unchanged');
+    await rm(file);
+    const next = await openReplyTrace({ directory });
+    await failed.close();
+    await next.write({ draft: 'recovered' });
+    await next.close();
+    assert.equal(JSON.parse(await readFile(file, 'utf8')).draft, 'recovered');
+  },
+);
+
+test(
+  'BUG-575: disabled traces release ownership after size and serialization failures',
+  { skip: process.platform === 'win32' },
+  async t => {
+    for (const failure of ['size', 'serialization']) {
+      const { directory, file } = await fixture(t);
+      const trace = await openReplyTrace({ directory });
+      await trace.write({ draft: 'preserved' });
+      const bad = failure === 'size' ? { draft: 'x'.repeat(1024 * 1024) } : {};
+      if (failure === 'serialization') bad.circular = bad;
+      await trace.write(bad);
+      const next = await openReplyTrace({ directory });
+      await trace.close();
+      await next.write({ draft: 'recovered' });
+      await next.close();
+      assert.ok((await stat(file)).size <= 1024 * 1024);
+      assert.deepEqual(
+        (await readFile(file, 'utf8'))
+          .trim()
+          .split('\n')
+          .map(line => JSON.parse(line).draft),
+        ['preserved', 'recovered'],
+      );
+    }
+  },
+);
+
+test(
   'BUG-175: tracing refuses symlinks, hardlinks and shared files without modifying them',
   { skip: process.platform === 'win32' },
   async t => {

@@ -1,13 +1,13 @@
-import { GRID } from './contracts.mjs';
+import { sceneGrid } from './scene-grid.mjs';
 export const distance = (a, b) =>
   a?.floor === b?.floor ? Math.abs(a.x - b.x) + Math.abs(a.y - b.y) : Infinity;
 const arrows = new Set(['➡️', '⬇️', '⬅️', '⬆️']);
-const conveyor = o => !o.isEntry && arrows.has(o.conveyorEmoji ?? o.emoji);
+export const isConveyor = o => !o.isEntry && arrows.has(o.conveyorEmoji ?? o.emoji);
 const fail = code =>
   Object.assign(new Error('The requested object is not currently reachable or usable.'), { code });
 export function usable(object, scene) {
   if (!object || (object.floor ?? 0) !== (scene?.floor ?? 0)) return false;
-  if (conveyor(object) || (object.emoji === '🎹' && !object.isEntry)) return true;
+  if (isConveyor(object) || (object.emoji === '🎹' && !object.isEntry)) return true;
   if (object.emoji === '🌀')
     return (
       !!object.portalPairId &&
@@ -18,6 +18,7 @@ export function usable(object, scene) {
           (o.floor ?? 0) === (object.floor ?? 0),
       ).length === 2
     );
+  if (object.stepTarget && !object.isEntry) return true;
   return (
     !!scene?.hasBasement &&
     ((object.emoji === '🕳️' && (object.floor ?? 0) === 0) ||
@@ -30,22 +31,24 @@ export function objectDestination(state, object, canStand = () => true) {
     floor = object.floor ?? self?.floor;
   if (!self || floor !== self.floor) return undefined;
   const objects = (state.scene?.objects ?? state.objects).filter(o => (o.floor ?? floor) === floor);
+  const grid = sceneGrid(state.scene);
+  if (!grid.contains(self.x, self.y)) return undefined;
   const blocked = new Set(state.scene?.blocked ?? []);
   for (const p of [
     ...state.blocked,
     ...objects,
     ...(state.roster ?? state.players).filter(p => p.floor === floor),
   ])
-    blocked.add(p.y * GRID.width + p.x);
-  const origin = self.y * GRID.width + self.x;
+    if (grid.contains(p.x, p.y)) blocked.add(grid.index(p.x, p.y));
+  const origin = grid.index(self.x, self.y);
   blocked.delete(origin);
   // A conveyor can be boarded at a reachable segment in its connected chain.
   const targets = [object];
-  if (conveyor(object) && object.emoji !== '🎹')
+  if (arrows.has(object.emoji) && !object.isEntry)
     for (let i = 0; i < targets.length; i++)
       for (const next of objects)
         if (
-          conveyor(next) &&
+          isConveyor(next) &&
           !targets.includes(next) &&
           Math.abs(next.x - targets[i].x) + Math.abs(next.y - targets[i].y) === 1
         )
@@ -60,15 +63,14 @@ export function objectDestination(state, object, canStand = () => true) {
     ]) {
       const x = target.x + dx,
         y = target.y + dy;
-      if (x >= 0 && y >= 0 && x < GRID.width && y < GRID.height)
-        adjacent.set(y * GRID.width + x, target);
+      if (grid.contains(x, y)) adjacent.set(grid.index(x, y), target);
     }
   const queue = [origin],
     seen = new Set(queue);
   for (let i = 0; i < queue.length; i++) {
     const cell = queue[i],
-      x = cell % GRID.width,
-      y = Math.floor(cell / GRID.width);
+      x = grid.minX + (cell % grid.width),
+      y = grid.minY + Math.floor(cell / grid.width);
     if (adjacent.has(cell) && canStand(x, y)) return { x, y, floor, object: adjacent.get(cell) };
     for (const [dx, dy] of [
       [1, 0],
@@ -78,16 +80,8 @@ export function objectDestination(state, object, canStand = () => true) {
     ]) {
       const nx = x + dx,
         ny = y + dy,
-        key = ny * GRID.width + nx;
-      if (
-        nx < 0 ||
-        ny < 0 ||
-        nx >= GRID.width ||
-        ny >= GRID.height ||
-        blocked.has(key) ||
-        seen.has(key)
-      )
-        continue;
+        key = grid.index(nx, ny);
+      if (!grid.contains(nx, ny) || blocked.has(key) || seen.has(key)) continue;
       seen.add(key);
       queue.push(key);
     }
@@ -134,6 +128,7 @@ export function createObjectGoals({ context, now, call, canStand }) {
         use,
         player,
         floor: state.self.floor,
+        previousMovement: state.movement?.id,
         expiresAt: now() + 45000,
       };
       goal = next;
@@ -141,7 +136,7 @@ export function createObjectGoals({ context, now, call, canStand }) {
         try {
           const result = await call(
             'scape_move_to',
-            { x: destination.x, y: destination.y, floor: destination.floor },
+            { x: destination.x, y: destination.y, floor: destination.floor, avoidObjects: true },
             tools,
           );
           if (goal === next) next.operation = result.operationId;
@@ -178,7 +173,11 @@ export function createObjectGoals({ context, now, call, canStand }) {
         await cancel();
         throw fail('stale_target');
       }
+      if (ownMovement) current.previousMovement = undefined;
       if (current.operation && state.movement && state.movement.id !== current.operation) {
+        // The command can be acknowledged before the observer publishes its first snapshot.
+        if (state.movement.id === current.previousMovement && now() < current.expiresAt)
+          return true;
         this.clear();
         return false;
       }
@@ -190,7 +189,8 @@ export function createObjectGoals({ context, now, call, canStand }) {
         await cancel();
         throw fail('target_unreachable');
       }
-      if (current.ridingPiano) {
+      if (current.operation && (!ownMovement || state.movement.status !== 'arrived')) return true;
+      if (current.riding) {
         if (state.self?.x !== current.entry.x || state.self?.y !== current.entry.y)
           current.started = true;
         if (current.started && !state.interacting) {
@@ -199,7 +199,7 @@ export function createObjectGoals({ context, now, call, canStand }) {
         }
         return true;
       }
-      if (current.playing) {
+      if (current.entering) {
         // A piano interaction is movement onto the key. Acceptance is not a
         // played note; wait for its confirmed position before the next score step.
         if (state.self?.x === object.x && state.self?.y === object.y && !state.interacting) {
@@ -217,12 +217,13 @@ export function createObjectGoals({ context, now, call, canStand }) {
           if (!usable(object, state.scene)) throw fail('interaction_unavailable');
           const entry = { x: state.self.x, y: state.self.y };
           await call('scape_interact', { target: object.id }, tools);
+          current.operation = undefined;
           if (goal !== current) return false;
-          if (object.emoji === '🎹') {
-            if (conveyor(object)) {
-              current.ridingPiano = true;
+          if (object.emoji === '🎹' || object.stepTarget || isConveyor(object)) {
+            if (isConveyor(object)) {
+              current.riding = true;
               current.entry = entry;
-            } else current.playing = true;
+            } else current.entering = true;
             return true;
           }
         }

@@ -44,6 +44,7 @@ export type AgentEvent =
       mood: 'neutral' | 'warm' | 'curious' | 'concerned' | 'playful';
     }
   | { type: 'action_failure'; code: string; player?: string }
+  | { type: 'gizmo'; interaction: NonNullable<AgentObservation['gizmoActivity']>[number] }
   | { type: 'speech'; player: AgentObservation['players'][number] }
   | { type: 'participants'; joined: string[]; left: string[] }
   | { type: 'movement'; operation: AgentMovement }
@@ -64,7 +65,12 @@ export interface AgentContext {
   interrupt(): void;
   /** Schedule one coalesced idle decision using the normal serialized queue. */
   requestTurn(): void;
-  /** Show thinking dots through public speech tools without replacing a visible reply. */
+  openActivity(channel: 'work' | 'task' | 'handoff' | 'turn'): {
+    update(code: string): Promise<void>;
+    close(): Promise<void>;
+  };
+  clearActivities(): Promise<void>;
+  /** Show a transient processing label, with speech dots on legacy gateways. */
   setThinking(thinking: boolean): Promise<void>;
 }
 export interface AgentPolicy {

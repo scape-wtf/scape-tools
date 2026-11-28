@@ -85,3 +85,10 @@ export declare function axisQuaternion(axis: number[], angle: number): Quaternio
 export declare function slerpQuaternion(a: Quaternion, b: Quaternion, t: number): Quaternion;
 /** Inspect GLB structure before a host parser sees it. No URLs, textures, skins or extensions. */
 export declare function validateGizmoModel(encoded: string): void;
+/** Read the two chunks of a self-contained GLB without copying its binary payload. */
+export declare function readStaticGlb(bytes: Uint8Array): {
+    document: any;
+    binary: DataView<ArrayBufferLike>;
+};
+/** Check core static geometry after any host-supported extensions have been resolved. */
+export declare function validateStaticMeshDocument(data: any, binary: DataView, elementLimit?: number): void;

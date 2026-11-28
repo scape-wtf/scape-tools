@@ -91,8 +91,15 @@ export class ScapeAgent {
   speak(text, id = crypto.randomUUID()) {
     return this.#call('speak', { sessionId: this.#session, id, text });
   }
-  moveTo(x, y, floor = 0, id = crypto.randomUUID()) {
-    return this.#call('move-to', { sessionId: this.#session, id, x, y, floor });
+  moveTo(x, y, floor = 0, id = crypto.randomUUID(), avoidObjects = false) {
+    return this.#call('move-to', {
+      sessionId: this.#session,
+      id,
+      x,
+      y,
+      floor,
+      ...(avoidObjects ? { avoidObjects: true } : {}),
+    });
   }
   action(action, body = {}, id = crypto.randomUUID()) {
     return this.#call(action, { ...body, sessionId: this.#session, id });

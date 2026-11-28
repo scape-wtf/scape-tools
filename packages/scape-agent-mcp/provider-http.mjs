@@ -155,9 +155,15 @@ export async function providerJSON(
       redirect: 'error',
       credentials: 'omit',
     });
+    const data = await readProviderJSON(response);
+    bounded.throwIfAborted();
+    return data;
   } catch (error) {
+    // Fetch resolves on headers. The same turn cancellation and deadline also
+    // apply while consuming the response, including an HTTP error body.
     signal?.throwIfAborted();
-    throw providerFailure(bounded.aborted ? 'request_timeout' : networkFailureReason(error));
+    if (bounded.aborted) throw providerFailure('request_timeout');
+    if (response) throw error;
+    throw providerFailure(networkFailureReason(error));
   }
-  return readProviderJSON(response);
 }

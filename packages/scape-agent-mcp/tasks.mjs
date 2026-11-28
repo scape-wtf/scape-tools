@@ -1,6 +1,53 @@
+import { verifiedChoice } from './verified-skills.mjs';
 import { AGENT_BUILDING_ENABLED } from './contracts.mjs';
-import { compileTask, invalidPlan, taskStepSchema } from './task-plans.mjs';
+import { isConveyor } from './world-goals.mjs';
+import { compileTask, invalidPlan, MAX_TASK_STEPS, taskStepSchema } from './task-plans.mjs';
 
+const noteCount = {
+  type: 'integer',
+  minimum: 1,
+  maximum: MAX_TASK_STEPS,
+  description:
+    'When the player specifies the total number of notes, copy that number here before composing. Count every key entry including repeated motifs and the ending. Rests are silent.',
+};
+
+// Use the same task contract, with only the pitches and rests a score can use.
+// The task queue still resolves every note against the current observed floor.
+export function pianoTaskTool(pitches, request) {
+  const total = compositionLength(request);
+  return {
+    name: 'agent_task',
+    description: 'Submit the entire ordered performance, including repeated notes and rests.',
+    inputSchema: {
+      type: 'object',
+      additionalProperties: false,
+      required: total ? ['steps', 'noteCount'] : ['steps'],
+      properties: {
+        noteCount: total ? { ...noteCount, enum: [total] } : noteCount,
+        steps: {
+          type: 'array',
+          minItems: 1,
+          maxItems: 512,
+          items: {
+            type: 'object',
+            additionalProperties: false,
+            required: ['action'],
+            properties: {
+              action: { type: 'string', enum: ['melody', 'wait'] },
+              notes: {
+                type: 'array',
+                minItems: 1,
+                maxItems: Math.min(total ?? 128, 128),
+                items: { type: 'string', enum: pitches },
+              },
+              milliseconds: { type: 'integer', minimum: 100, maximum: 60000 },
+            },
+          },
+        },
+      },
+    },
+  };
+}
 const creativeTaskTool = {
   name: 'agent_task',
   description:
@@ -10,6 +57,7 @@ const creativeTaskTool = {
     additionalProperties: false,
     required: ['steps'],
     properties: {
+      noteCount,
       steps: { type: 'array', minItems: 1, maxItems: 512, items: taskStepSchema },
     },
   },
@@ -20,12 +68,13 @@ export const taskTool = AGENT_BUILDING_ENABLED
   : {
       name: 'agent_task',
       description:
-        'Queue ordered visits, uses of existing objects, player approaches, expressions and rests. Acceptance is not completion. Scenery editing is unavailable.',
+        'Queue a whole performance or sequence. For songs submit action melody with an ordered notes array using observed piano pitches; compose the notes yourself for an original tune. To add a rest between phrases insert a wait step. Other steps visit or use objects, approach players or express. Acceptance is not completion. Use the owner chat editing tool for scenery changes.',
       inputSchema: {
         type: 'object',
         additionalProperties: false,
         required: ['steps'],
         properties: {
+          noteCount,
           steps: {
             type: 'array',
             minItems: 1,
@@ -35,8 +84,15 @@ export const taskTool = AGENT_BUILDING_ENABLED
               additionalProperties: false,
               required: ['action'],
               properties: {
-                action: { type: 'string', enum: ['visit', 'use', 'approach', 'express', 'wait'] },
+                action: {
+                  type: 'string',
+                  enum: ['visit', 'use', 'approach', 'express', 'wait', 'melody'],
+                },
+                notes: taskStepSchema.properties.notes,
                 target: taskStepSchema.properties.target,
+                choice: taskStepSchema.properties.choice,
+                values: taskStepSchema.properties.values,
+                confirmed: taskStepSchema.properties.confirmed,
                 repeat: taskStepSchema.properties.repeat,
                 milliseconds: taskStepSchema.properties.milliseconds,
               },
@@ -46,9 +102,32 @@ export const taskTool = AGENT_BUILDING_ENABLED
       },
     };
 const invalid = invalidPlan;
+const countWords =
+  'one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen'.split(
+    ' ',
+  );
+// Bind a plainly stated composition length even if a provider omits the optional
+// score field. More complex requests (multiple pieces or performances) stay with the planner.
+const compositionLength = text => {
+  const match =
+    /\b(?:compose|write|improvise|make up)\s+(?:and (?:perform|play)\s+)?(?:an?\s+)?(\d{1,3}|[a-z]+)[ -]notes?\b/gi;
+  const lengths = [...text.matchAll(match)];
+  if (lengths.length !== 1 || /\b(?:twice|thrice|times|encore|another)\b/i.test(text)) return;
+  const word = lengths[0][1].toLowerCase();
+  return Number(word) || countWords.indexOf(word) + 1 || undefined;
+};
 
 /** Session-local plans: no replay across a reconnect, no claiming acceptance as completion. */
-export function createTaskQueue({ context, goals, call, now = Date.now, onChange = () => {} }) {
+export function createTaskQueue({
+  context,
+  goals,
+  call,
+  skillForChoice,
+  onSkill,
+  now = Date.now,
+  onChange = () => {},
+}) {
+  let taskActivity;
   let active,
     serial = 0;
   const history = [];
@@ -89,6 +168,8 @@ export function createTaskQueue({ context, goals, call, now = Date.now, onChange
         if (error) step.error = error;
       }
     active = undefined;
+    void taskActivity?.close();
+    taskActivity = undefined;
     goals.clear();
     publish();
     return {
@@ -101,7 +182,7 @@ export function createTaskQueue({ context, goals, call, now = Date.now, onChange
       steps: (task.steps.length <= 16
         ? task.steps
         : task.steps.slice(Math.max(0, task.index - 8), task.index + 8)
-      ).map(step => ({ ...step })),
+      ).map(({ skill: _skill, ...step }) => step),
       ...(task.steps.length > 16 ? { truncated: true } : {}),
     };
   };
@@ -129,10 +210,44 @@ export function createTaskQueue({ context, goals, call, now = Date.now, onChange
     cancel() {
       return finish('cancelled');
     },
-    start(steps, player, catalog) {
+    start(steps, player, catalog, requestedNotes) {
       const state = context.observation;
-      if (!player || !state.players.some(p => p.id === player)) throw invalid();
+      const speaker = state.players.find(p => p.id === player);
+      if (!player || !speaker) throw invalid();
+      const request = String(speaker.text ?? '').slice(0, 1024);
+      if (Array.isArray(steps) && steps.some(step => step?.action === 'melody'))
+        requestedNotes = compositionLength(request) ?? requestedNotes;
       steps = compileTask(steps, state, catalog);
+      // Approaching and waiting beside a belt cannot satisfy a boarding request.
+      if (
+        /^(?:please\s+)?(?:ride|board)\b[^.!?]*\b(?:conveyors?|belts?)\b/i.test(request) &&
+        !/\b(?:if|unless|instead|pretend|imagine)\b/i.test(request) &&
+        !steps.some(
+          s =>
+            s.action === 'use' &&
+            !s.choice &&
+            state.scene?.objects.some(o => o.id === s.target && isConveyor(o)),
+        )
+      ) {
+        throw invalidPlan(
+          'To board the requested conveyor, use its observed starting tile. Visiting only stands beside it. One entry carries the rider through connected belts.',
+        );
+      }
+      if (requestedNotes !== undefined) {
+        const keys = new Set(state.scene?.objects.filter(o => o.emoji === '🎹').map(o => o.id));
+        const count = steps.filter(
+          step => step.action === 'use' && !step.choice && keys.has(step.target),
+        ).length;
+        if (
+          !Number.isInteger(requestedNotes) ||
+          requestedNotes < 1 ||
+          requestedNotes > MAX_TASK_STEPS ||
+          count !== requestedNotes
+        )
+          throw invalidPlan(
+            `The requested total is ${requestedNotes} notes. This score contains ${count}. Fit the entire phrase, including its returning motif, within that total before playing.`,
+          );
+      }
       if (active)
         throw Object.assign(
           new Error('A task is already active. Wait for its result or cancel it.'),
@@ -142,10 +257,7 @@ export function createTaskQueue({ context, goals, call, now = Date.now, onChange
       active = {
         id: ++serial,
         player,
-        request: String(state.players.find(person => person.id === player)?.text ?? '').slice(
-          0,
-          1024,
-        ),
+        request,
         status: 'running',
         steps: steps.map(step => {
           const object = state.scene?.objects.find(object => object.id === step.target);
@@ -160,11 +272,29 @@ export function createTaskQueue({ context, goals, call, now = Date.now, onChange
                       ? `Rest ${step.milliseconds}ms`
                       : step.target),
           ).slice(0, 120);
-          return { ...step, label, status: 'pending' };
+          const skill =
+            step.choice &&
+            !step.confirmed &&
+            !Object.keys(step.values ?? {}).length &&
+            skillForChoice?.(step.choice);
+          return {
+            ...step,
+            ...(skill && skill.target === step.target ? { skill } : {}),
+            label,
+            status: 'pending',
+          };
         }),
         index: 0,
         nextAt: 0,
       };
+      const pianoTargets = new Set(
+        state.scene?.objects.filter(o => o.emoji === '🎹').map(o => o.id),
+      );
+      active.musical = steps.every(
+        s => s.action === 'use' && !s.choice && pianoTargets.has(s.target),
+      );
+      taskActivity = context.openActivity?.('task');
+      void taskActivity?.update(active.musical ? `note:1/${steps.length}` : 'acting');
       history.unshift(active);
       history.length = Math.min(history.length, 20);
       publish();
@@ -182,6 +312,8 @@ export function createTaskQueue({ context, goals, call, now = Date.now, onChange
       try {
         if (step.status === 'pending') {
           step.status = 'running';
+          if (task.musical)
+            void taskActivity?.update(`note:${task.index + 1}/${task.steps.length}`);
           step.expiresAt = now() + 45000;
           publish();
           if (step.action === 'wait') {
@@ -216,7 +348,13 @@ export function createTaskQueue({ context, goals, call, now = Date.now, onChange
             task.nextAt = now() + 1100;
           } else if (step.action === 'approach')
             await call('scape_approach', { player: step.target }, tools);
-          else await goals.start(step.target, step.action === 'use', task.player, tools);
+          else
+            await goals.start(
+              step.target,
+              step.action === 'use' && !step.choice,
+              task.player,
+              tools,
+            );
         } else if (['visit', 'use'].includes(step.action)) {
           if (!goals.current || !(await goals.advance(tools)))
             throw Object.assign(new Error(), { code: 'target_unreachable' });
@@ -239,6 +377,36 @@ export function createTaskQueue({ context, goals, call, now = Date.now, onChange
           await call('scape_stop', {}, tools);
         } else if (goals.current) return;
         if (active !== task) return;
+        if (step.choice) {
+          const { target, values, confirmed } = step;
+          let choice = step.choice;
+          if (step.skill) {
+            const current = await call('scape_inspect_gizmo', { target }, tools);
+            if (active !== task || context.signal.aborted) return;
+            if (
+              !(context.observation.roster ?? context.observation.players).some(
+                p => p.id === task.player,
+              )
+            )
+              return finish('cancelled');
+            const offer = verifiedChoice(current, step.skill.label);
+            if (
+              !offer ||
+              (step.skill.binding ? offer.binding !== step.skill.binding : offer.choice !== choice)
+            )
+              throw Object.assign(new Error(), { code: 'stale_target' });
+            choice = offer.choice;
+          }
+          const result = await call(
+            'scape_use_gizmo',
+            { target, choice, values, confirmed },
+            tools,
+          );
+          if (active !== task || context.signal.aborted) return;
+          if (!result?.ok) throw Object.assign(new Error(), { code: 'interaction_unavailable' });
+          step.result = { sceneRevision: result.sceneRevision };
+          if (step.skill) onSkill?.('operate_control');
+        }
         step.status = 'complete';
         task.index++;
         publish();
@@ -264,6 +432,8 @@ export function createTaskQueue({ context, goals, call, now = Date.now, onChange
             'invalid_edit',
             'edit_receipt_unavailable',
             'interaction_unavailable',
+            'confirmation_required',
+            'invalid_fields',
             'target_unavailable',
             'stale_target',
             'target_unreachable',

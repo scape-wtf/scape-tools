@@ -164,3 +164,72 @@ test('connection errors end heartbeat and invalidate waiting observations', asyn
   await flush();
   assert.equal(f.calls.filter(c => c[0] === 'leave').length, 1);
 });
+
+test('sleep reports retain the prior room session while ordinary status reads are passive', async t => {
+  const f = fixture();
+  t.after(() => f.bridge.close());
+  f.client.action = async (...args) => f.calls.push(args);
+  await f.bridge.enter();
+  await f.bridge.leave();
+  await f.bridge.worldStatus();
+  await f.bridge.worldStatus(undefined, 'sleeping');
+  assert.deepEqual(f.calls.slice(-2), [
+    ['world-status', {}],
+    ['world-status', { runnerState: 'sleeping', runnerSession: 'session-one' }],
+  ]);
+});
+
+for (const cancellation of ['abort', 'stop', 'leave', 'close']) {
+  test(`BUG-574: ${cancellation} during avatar approval polling prevents mutation`, async t => {
+    const f = fixture();
+    t.after(() => f.bridge.close());
+    await f.bridge.enter();
+    let approve;
+    f.client.pairingStatus = () =>
+      new Promise(resolve => {
+        approve = resolve;
+      });
+    f.client.avatar = async args => {
+      f.calls.push(['avatar', args]);
+      return { ok: true };
+    };
+    const controller = new AbortController();
+    const changing = f.bridge.avatar({ kind: 'emoji', emoji: '🌱' }, controller.signal);
+    const rejected = assert.rejects(changing, /cancelled/);
+    await flush();
+    const finished =
+      cancellation === 'abort'
+        ? controller.abort()
+        : cancellation === 'stop'
+          ? f.bridge.stop('stop-avatar')
+          : cancellation === 'leave'
+            ? f.bridge.leave()
+            : f.bridge.close();
+    approve({ approved: true });
+    await rejected;
+    await finished;
+    assert.equal(
+      f.calls.some(call => call[0] === 'avatar'),
+      false,
+    );
+  });
+}
+
+test('BUG-574: approved avatar dispatch remains once-only when cancellation follows dispatch', async t => {
+  const f = fixture();
+  t.after(() => f.bridge.close());
+  let finish;
+  f.client.avatar = args => {
+    f.calls.push(['avatar', args]);
+    return new Promise(resolve => {
+      finish = resolve;
+    });
+  };
+  const controller = new AbortController();
+  const changing = f.bridge.avatar({ kind: 'emoji', emoji: '🌱' }, controller.signal);
+  await flush();
+  assert.equal(f.calls.filter(call => call[0] === 'avatar').length, 1);
+  controller.abort();
+  finish({ ok: true });
+  assert.deepEqual(await changing, { ok: true });
+});

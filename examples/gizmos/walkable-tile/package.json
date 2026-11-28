@@ -9,11 +9,11 @@
     "test": "npm run build && node --test test/*.test.mjs"
   },
   "dependencies": {
-    "@scape-wtf/sdk": "0.3.5"
+    "@scape-wtf/sdk": "0.3.6"
   },
   "devDependencies": {
     "typescript": "^5.3.0",
-    "@scape-wtf/cli": "0.1.12"
+    "@scape-wtf/cli": "0.1.13"
   },
   "scape": {
     "entry": "src/project.ts"

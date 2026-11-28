@@ -30,7 +30,7 @@ export async function agentApplication(
         origin: profile.origin,
         conversation: profile.config.provider?.model,
         decision: profile.config.decision?.model,
-        conversationLimit: profile.config.limits?.maxModelCalls ?? 200,
+        conversationLimit: profile.config.limits?.maxModelCalls ?? 0,
         decisionLimit: profile.config.decision?.maxRequests,
       });
     await refreshNotes();

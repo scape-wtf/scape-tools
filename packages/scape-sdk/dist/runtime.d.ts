@@ -2,6 +2,7 @@ import { type GizmoSignals } from './connections.js';
 import { type GizmoReaction } from './reaction.js';
 import { type GizmoPreview } from './soundBank.js';
 import { type ObjectConfiguration, type ObjectAction, type ObjectContext, type ObjectDefinition, type ObjectInstance } from './api.js';
+export * from './participantInteractions.js';
 export declare const OBJECT_STATE_BYTE_LIMIT = 32768;
 /** Validate an opaque saved envelope without activating an uninstalled definition. */
 export declare function isObjectEnvelope(value: unknown): value is ObjectInstance;

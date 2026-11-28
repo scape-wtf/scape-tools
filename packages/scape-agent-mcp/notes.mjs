@@ -2,6 +2,7 @@ import { mkdir, lstat, open, rename, unlink } from 'node:fs/promises';
 import { constants } from 'node:fs';
 import { createHash, randomUUID } from 'node:crypto';
 import path from 'node:path';
+import { acquirePrivateProcessLock } from './process-lock.mjs';
 
 const retention = 30 * 86400000;
 const hash = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
@@ -27,7 +28,7 @@ export async function openConversationNotes({ directory, readOnly = false, now =
     throw new Error('Conversation notes require a private owner-only directory.');
   const file = path.join(folder, 'notes.json'),
     lock = path.join(folder, 'writer.lock');
-  let locked = false,
+  let release,
     rows = [],
     pending = Promise.resolve(),
     closed = false,
@@ -50,27 +51,15 @@ export async function openConversationNotes({ directory, readOnly = false, now =
     }
   };
   if (!readOnly) {
-    // An interrupted process leaves a PID, so it can be recovered without deleting a live writer's lock.
     try {
-      const pid = Number(await privateRead(lock, 32));
-      if (!Number.isSafeInteger(pid) || pid <= 0)
-        throw new Error('Invalid conversation memory lock.');
-      try {
-        process.kill(pid, 0);
-        throw new Error('Conversation memory is already open.');
-      } catch (error) {
-        if (error.code !== 'ESRCH') throw error;
-      }
-      await unlink(lock);
+      release = await acquirePrivateProcessLock(lock, { legacy: 'pid' });
     } catch (error) {
-      if (error.code !== 'ENOENT') throw error;
-    }
-    const handle = await open(lock, 'wx', 0o600);
-    try {
-      await handle.writeFile(String(process.pid));
-      locked = true;
-    } finally {
-      await handle.close();
+      throw new Error(
+        error.code === 'process_lock_in_use'
+          ? 'Conversation memory is already open.'
+          : 'Cannot read the private conversation memory lock. Check its ownership, permissions and format.',
+        { cause: error },
+      );
     }
   }
   const prune = () => {
@@ -98,7 +87,7 @@ export async function openConversationNotes({ directory, readOnly = false, now =
     needsPrune = rows.length !== saved.notes.length;
   } catch (error) {
     if (error.code !== 'ENOENT') {
-      if (locked) await unlink(lock);
+      await release?.();
       throw new Error(
         'Cannot read private conversation notes. Inspect the local notes file before retrying.',
       );
@@ -135,7 +124,7 @@ export async function openConversationNotes({ directory, readOnly = false, now =
     try {
       await mutate(rows => rows);
     } catch (error) {
-      if (locked) await unlink(lock);
+      await release?.();
       throw error;
     }
   }
@@ -185,10 +174,7 @@ export async function openConversationNotes({ directory, readOnly = false, now =
       if (closed) return;
       closed = true;
       await pending;
-      if (locked) {
-        locked = false;
-        await unlink(lock);
-      }
+      await release?.();
     },
   };
 }

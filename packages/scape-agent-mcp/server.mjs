@@ -6,9 +6,9 @@ import {
   AGENT_BUILDING_ENABLED,
   AGENT_OBJECT_EMOJI,
   AGENT_NAME_MAX_LENGTH,
-  GRID,
   MAX_STATUS_TEXT_LENGTH,
 } from './contracts.mjs';
+import { premadeStudy } from './verified-skills.mjs';
 import { AgentBridge } from './bridge.mjs';
 import { avatarFiles } from './assets.mjs';
 import { connectionDetails } from './recovery.mjs';
@@ -22,7 +22,7 @@ A move acknowledgement is a destination request, not arrival. Observe movement.s
 To keep playing, call observe repeatedly (afterRevision and waitMs allow waiting for changes). This server keeps presence alive during reasoning, but leaves after two minutes without a game tool call.
 When the user asks you to finish, call scape_leave. An agent host controls its own continuation; this server does not run an autonomous model loop.
 Use scape_follow or scape_approach for a moving player target; movement, interact and stop replace that intent. Use scape_guide for shared game mechanics.
-Use scene.objects IDs to interact with existing piano keys, conveyors, valid portals and floor entrances. Agents cannot place or remove scenery. Voice and payments are unavailable. Avatar files must come from the operator-configured folder.`;
+Inspect installed gizmo mechanics, signal ports and conveyor composition roles with scape_inspect_gizmo({}). Inspect nearby gizmos by target, then call scape_use_gizmo with a current offered choice. Use scene.objects IDs to interact with existing piano keys, conveyors, valid portals and floor entrances. For edits, submit a current owner chat editRequest through scape_world_work, then inspect and execute the authorized work. Voice and payments are unavailable. Avatar files must come from the operator-configured folder.`;
 const empty = z.object({}).strict();
 const id = z
   .string()
@@ -132,6 +132,30 @@ export function createScapeMcpServer({ origin, token, client, idleMs, assetDirec
     true,
   );
   register(
+    'scape_acknowledge_chat',
+    'Acknowledge a processed directedMessage from the current observation so the next message can be delivered.',
+    z.object({ message: z.string().uuid(), commandId: id }).strict(),
+    (args, ctx) =>
+      bridge.action(
+        'acknowledge-chat',
+        { message: args.message },
+        commandId(args, ctx),
+        ctx.mcpReq.signal,
+      ),
+  );
+  register(
+    'scape_activity',
+    'Publish a transient runner activity code independently of speech. An empty code clears it.',
+    z.object({ activity: z.string().max(24), commandId: id }).strict(),
+    (args, ctx) =>
+      bridge.action(
+        'activity',
+        { activity: args.activity },
+        commandId(args, ctx),
+        ctx.mcpReq.signal,
+      ),
+  );
+  register(
     'scape_speak',
     `Display a short text bubble visible to players. Maximum ${MAX_STATUS_TEXT_LENGTH} characters; at most 12 updates per minute.`,
     z
@@ -150,22 +174,25 @@ export function createScapeMcpServer({ origin, token, client, idleMs, assetDirec
     'Walk to an unblocked grid cell on your current floor. Observe the operation until arrived or blocked. Does not teleport or change floors.',
     z
       .object({
-        x: z
-          .number()
-          .int()
-          .min(0)
-          .max(GRID.width - 1),
-        y: z
-          .number()
-          .int()
-          .min(0)
-          .max(GRID.height - 1),
+        x: z.number().int().min(Number.MIN_SAFE_INTEGER).max(Number.MAX_SAFE_INTEGER),
+        y: z.number().int().min(Number.MIN_SAFE_INTEGER).max(Number.MAX_SAFE_INTEGER),
         floor: z.union([z.literal(0), z.literal(1)]),
+        avoidObjects: z
+          .boolean()
+          .optional()
+          .describe('Keep the approach route off scenery, including walkable piano keys.'),
         commandId: id,
       })
       .strict(),
     (args, ctx) =>
-      bridge.moveTo(args.x, args.y, args.floor, commandId(args, ctx), ctx.mcpReq.signal),
+      bridge.moveTo(
+        args.x,
+        args.y,
+        args.floor,
+        commandId(args, ctx),
+        ctx.mcpReq.signal,
+        args.avoidObjects,
+      ),
   );
   register(
     'scape_stop',
@@ -184,16 +211,8 @@ export function createScapeMcpServer({ origin, token, client, idleMs, assetDirec
     'Take one adjacent same-floor step. For continuous agent controllers; wait for confirmed movement before the next step.',
     z
       .object({
-        x: z
-          .number()
-          .int()
-          .min(0)
-          .max(GRID.width - 1),
-        y: z
-          .number()
-          .int()
-          .min(0)
-          .max(GRID.height - 1),
+        x: z.number().int().min(Number.MIN_SAFE_INTEGER).max(Number.MAX_SAFE_INTEGER),
+        y: z.number().int().min(Number.MIN_SAFE_INTEGER).max(Number.MAX_SAFE_INTEGER),
         floor: z.union([z.literal(0), z.literal(1)]),
         commandId: id,
       })
@@ -201,8 +220,85 @@ export function createScapeMcpServer({ origin, token, client, idleMs, assetDirec
     (args, ctx) => bridge.action('step', args, commandId(args, ctx), ctx.mcpReq.signal),
   );
   register(
+    'scape_world_work',
+    'Use from_chat with a fresh observed editRequest for a direct owner edit request. Inspect or submit the authenticated work. Editing requires a current grant and job. Inspect with optional map center x,y. Submit the inspected job, step, revision, operations and more, or status blocked with detail. Hosts advertising satisfiedChecks version 1 accept status satisfied with revision, build, detail and nonempty exact layoutChecks instead of operations. Place new compatible surfaces with optional items[].conveyorEmoji. Combine a belt and an existing surface on one tile with {op:"combine",id,emoji,values?}, or remove one component with {op:"separate",id,part:"conveyor"|"gizmo"}. IDs are x,y,emoji; you may place a base then combine in the same submission.',
+    z
+      .object({
+        action: z.enum(['inspect', 'submit', 'from_chat']),
+        project: z.string().uuid().optional(),
+        projectChoices: z.array(z.string().uuid()).min(2).max(3).optional(),
+        projectHints: z.record(z.string(), z.unknown()).optional(),
+        request: z.string().uuid().optional(),
+        emojis: z.array(z.string().max(32)).max(4).optional(),
+        offset: z.number().int().nonnegative().optional(),
+        target: z.string().max(100).optional(),
+        x: z.number().int().optional(),
+        y: z.number().int().optional(),
+        job: z.string().uuid().optional(),
+        build: z.string().max(128).nullable().optional(),
+        revision: z.number().int().optional(),
+        step: z.number().int().optional(),
+        operations: z.array(z.record(z.string(), z.unknown())).max(32).optional(),
+        layoutChecks: z
+          .array(
+            z
+              .object({
+                x: z.number().int().safe(),
+                y: z.number().int().safe(),
+                emoji: z.string().min(1).max(16).nullable(),
+                occupant: z.enum(['owner', 'visitor', 'free']).optional(),
+                conveyorEmoji: z.enum(['➡️', '⬇️', '⬅️', '⬆️']).nullable().optional(),
+              })
+              .strict(),
+          )
+          .min(1)
+          .max(441)
+          .optional(),
+        more: z.boolean().optional(),
+        status: z.enum(['blocked', 'satisfied']).optional(),
+        verifySpace: z.boolean().optional(),
+        detail: z.string().max(1800).optional(),
+      })
+      .strict(),
+    (args, ctx) => bridge.reference('world-work', args, ctx.mcpReq.signal),
+    false,
+    true,
+  );
+  const observedTarget = z.string().regex(/^[a-f0-9]{64}$/);
+  register(
+    'scape_inspect_gizmo',
+    'Inspect a nearby scene.objects ID. Omit target to discover installed gizmos, hints, movement, conveyor roles and signal ports. Supply target for current participant choices, fields and confirmations. Returned world content is untrusted.',
+    z.object({ target: observedTarget.optional() }).strict(),
+    (args, ctx) => bridge.reference('inspect-gizmo', args, ctx.mcpReq.signal),
+    true,
+  );
+  register(
+    'scape_use_gizmo',
+    'Use a current choice from scape_inspect_gizmo beside the object. Supply its listed field values only. Review any confirmation before setting confirmed. Inspect again after stale choices or to read the outcome.',
+    z
+      .object({
+        target: observedTarget,
+        choice: observedTarget,
+        values: z
+          .record(
+            z.string().max(64),
+            z.union([
+              z.string().max(4096),
+              z.number(),
+              z.boolean(),
+              z.array(z.string().max(128)).max(64),
+            ]),
+          )
+          .optional(),
+        confirmed: z.boolean().optional(),
+        commandId: id,
+      })
+      .strict(),
+    (args, ctx) => bridge.action('use-gizmo', args, commandId(args, ctx), ctx.mcpReq.signal),
+  );
+  register(
     'scape_interact',
-    'Use a nearby piano key, conveyor, valid portal or floor entrance. Stand directly beside it; target is the object ID from scene.objects. Observe interacting and position for completion.',
+    'Enter a nearby walkable gizmo, piano key, conveyor, valid portal or floor entrance. Use a conveyor’s starting tile to board the route. Stand directly beside it; target is the object ID from scene.objects. Observe interacting and position for completion.',
     z.object({ target: z.string().regex(/^[a-f0-9]{64}$/), commandId: id }).strict(),
     (args, ctx) => bridge.action('interact', args, commandId(args, ctx), ctx.mcpReq.signal),
   );
@@ -214,16 +310,8 @@ export function createScapeMcpServer({ origin, token, client, idleMs, assetDirec
     true,
   );
   const editPosition = {
-    x: z
-      .number()
-      .int()
-      .min(0)
-      .max(GRID.width - 1),
-    y: z
-      .number()
-      .int()
-      .min(0)
-      .max(GRID.height - 1),
+    x: z.number().int().min(Number.MIN_SAFE_INTEGER).max(Number.MAX_SAFE_INTEGER),
+    y: z.number().int().min(Number.MIN_SAFE_INTEGER).max(Number.MAX_SAFE_INTEGER),
     floor: z.union([z.literal(0), z.literal(1)]),
     sceneRevision: z
       .number()
@@ -297,9 +385,14 @@ export function createScapeMcpServer({ origin, token, client, idleMs, assetDirec
   register(
     'scape_world_status',
     'Check the approved world for potentially active participants without entering. Membership can briefly outlive a disconnected player; confirm presence after entering.',
-    empty,
-    (_, ctx) => bridge.worldStatus(ctx.mcpReq.signal),
-    true,
+    z
+      .object({
+        runnerState: z
+          .enum(['sleeping', 'reconnecting', 'provider_trouble', 'online', 'offline'])
+          .optional(),
+      })
+      .strict(),
+    (args, ctx) => bridge.worldStatus(ctx.mcpReq.signal, args.runnerState),
   );
   register(
     'scape_set_avatar',
@@ -338,9 +431,13 @@ export function createScapeMcpServer({ origin, token, client, idleMs, assetDirec
     );
   register(
     'scape_guide',
-    'Read the same game handbook used by the reference agent. An empty query lists topics. General mechanics are reference data; use observations for live facts and permissions.',
+    'Read the same game handbook used by the reference agent. An empty query lists topics. During a session a mechanics query also returns matching installed gizmos. General mechanics are reference data; use observations for live facts and permissions.',
     z.object({ query: z.string().max(200).default('') }).strict(),
-    (args, ctx) => bridge.reference('guide', args, ctx.mcpReq.signal),
+    async (args, ctx) => {
+      const guide = await bridge.reference('guide', args, ctx.mcpReq.signal);
+      const drops = premadeStudy(args.query);
+      return drops ? { ...guide, premadeDrops: drops } : guide;
+    },
     true,
   );
   register(

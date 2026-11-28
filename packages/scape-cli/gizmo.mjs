@@ -146,6 +146,13 @@ export async function dev(directory, originValue) {
               previous = uploaded.revision;
               lastCode = result.code;
               ui.success(`Preview updated · ${previous.slice(0, 8)}`);
+              try {
+                const report = await request('participant-preview');
+                if (report.revision === previous) printParticipantPreview(report.gizmos, ui);
+              } catch (failure) {
+                if (failure.status === 403) throw failure;
+                ui.line('Participant preview unavailable on this host.', 'muted');
+              }
             }
             ui.clear();
             error = '';
@@ -186,5 +193,31 @@ export async function dev(directory, originValue) {
     await request('stop').catch(() => {});
     ui.success('Live updates stopped. Your world and saved state remain.');
     ui.close();
+  }
+}
+
+export function printParticipantPreview(gizmos, ui) {
+  const plain = value => value.replace(/[\p{Cc}\p{Cf}]/gu, ' ');
+  ui.line('Participant agent preview · initial state');
+  for (const gizmo of gizmos) {
+    ui.line(`${plain(gizmo.type)} · ${plain(gizmo.title)}`);
+    if (gizmo.description) ui.line(plain(gizmo.description));
+    if (gizmo.instructions) ui.line(plain(gizmo.instructions));
+    for (const item of gizmo.items)
+      ui.line([item.title, item.description].filter(Boolean).map(plain).join(' · '));
+    if (!gizmo.choices.length) ui.line('No actions available.');
+    for (const choice of gizmo.choices) {
+      ui.line(
+        plain(choice.label) +
+          (choice.pressed === undefined ? '' : choice.pressed ? ' (on)' : ' (off)'),
+      );
+      for (const field of choice.fields) ui.line('  ' + plain(JSON.stringify(field)));
+      if (choice.confirm) ui.line('  ' + plain(choice.confirm));
+    }
+    if (gizmo.missing.length)
+      ui.line(
+        `No participant control in the initial state for ${gizmo.missing.map(plain).join(', ')}. Check conditional controls or describe the interaction.`,
+        'warning',
+      );
   }
 }

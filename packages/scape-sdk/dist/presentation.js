@@ -114,7 +114,12 @@ export function validateGizmoModel(encoded) {
     if (typeof encoded !== 'string' || encoded.length > 700000)
         throw new Error('Gizmo model exceeds its limit');
     const bytes = Uint8Array.from(atob(encoded), c => c.charCodeAt(0));
-    const v = new DataView(bytes.buffer);
+    const { document, binary } = readStaticGlb(bytes);
+    validateStaticMeshDocument(document, binary);
+}
+/** Read the two chunks of a self-contained GLB without copying its binary payload. */
+export function readStaticGlb(bytes) {
+    const v = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
     if (bytes.length < 28 ||
         v.getUint32(0, true) !== 0x46546c67 ||
         v.getUint32(4, true) !== 2 ||
@@ -126,7 +131,14 @@ export function validateGizmoModel(encoded) {
         v.getUint32(end + 4, true) !== 0x004e4942 ||
         end + 8 + v.getUint32(end, true) !== bytes.length)
         throw new Error('Invalid gizmo GLB chunks');
-    const data = JSON.parse(new TextDecoder().decode(bytes.subarray(20, end))), bin = v.getUint32(end, true);
+    return {
+        document: JSON.parse(new TextDecoder().decode(bytes.subarray(20, end))),
+        binary: new DataView(bytes.buffer, bytes.byteOffset + end + 8, v.getUint32(end, true)),
+    };
+}
+/** Check core static geometry after any host-supported extensions have been resolved. */
+export function validateStaticMeshDocument(data, binary, elementLimit = 300000) {
+    const bin = binary.byteLength;
     if (data.asset?.version !== '2.0' ||
         data.images?.length ||
         data.textures?.length ||
@@ -192,19 +204,17 @@ export function validateGizmoModel(encoded) {
                 b.byteLength)
             throw new Error('Invalid model accessor');
         count += a.count;
+        if (count > elementLimit)
+            throw new Error('Model is too complex');
         if (a.componentType === 5126)
             for (let i = 0; i < a.count; i++)
                 for (let c = 0; c < width; c++)
-                    if (!finite(v.getFloat32(end +
-                        8 +
-                        (b.byteOffset ?? 0) +
+                    if (!finite(binary.getFloat32((b.byteOffset ?? 0) +
                         (a.byteOffset ?? 0) +
                         i * (b.byteStride ?? width * component) +
                         c * component, true), -1000000, 1000000))
                         throw new Error('Invalid model coordinate');
     }
-    if (count > 300000)
-        throw new Error('Gizmo model is too complex');
     let primitives = 0;
     for (const mesh of data.meshes) {
         if (!Array.isArray(mesh.primitives))

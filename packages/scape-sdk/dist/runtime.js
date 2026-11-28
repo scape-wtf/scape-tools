@@ -19,6 +19,7 @@ import { gizmoAmbienceError, gizmoSoundsError, gizmoAudioError } from './audio.j
 import { gizmoWorldText, validGizmoTextEditor } from './text.js';
 import { validGizmoPresentation, validGizmoTimeline } from './presentation.js';
 import { actorId, exactKeys, jsonData, ObjectActionError, objectId, record, } from './api.js';
+export * from './participantInteractions.js';
 export const OBJECT_STATE_BYTE_LIMIT = 32_768;
 /** Validate an opaque saved envelope without activating an uninstalled definition. */
 export function isObjectEnvelope(value) {

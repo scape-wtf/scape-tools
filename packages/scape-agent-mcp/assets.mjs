@@ -30,12 +30,18 @@ export function avatarFiles(directory) {
       const file = await open(filename, 'r');
       try {
         const stat = await file.stat();
-        if (!stat.isFile() || stat.size > 512 * 1024)
-          throw new Error('Avatar file exceeds 512 KiB.');
-        const bytes = Buffer.alloc(512 * 1024 + 1);
-        const { bytesRead } = await file.read(bytes, 0, bytes.length, 0);
-        if (bytesRead > 512 * 1024) throw new Error('Avatar file exceeds 512 KiB.');
-        return bytes.subarray(0, bytesRead).toString('base64');
+        const limit = kind === 'glb' ? 4 * 1024 * 1024 : 512 * 1024;
+        if (!stat.isFile() || stat.size > limit)
+          throw new Error('Avatar file exceeds its size limit.');
+        const bytes = Buffer.alloc(stat.size + 1);
+        let offset = 0;
+        while (offset < bytes.length) {
+          const { bytesRead } = await file.read(bytes, offset, bytes.length - offset, offset);
+          if (!bytesRead) break;
+          offset += bytesRead;
+        }
+        if (offset !== stat.size) throw new Error('Avatar file changed while reading.');
+        return bytes.subarray(0, offset).toString('base64');
       } finally {
         await file.close();
       }

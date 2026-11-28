@@ -3,7 +3,28 @@ export const ROOM_PROTOCOL = 1;
 /** Wire safety bound; conversational brevity is a soft model instruction. */
 export const MAX_STATUS_TEXT_LENGTH = 320;
 export const CAPACITY = 100;
-export const GRID = { width: 64, height: 40 } as const;
+export interface GridRectangle {
+  width: number;
+  height: number;
+  minX?: number;
+  minY?: number;
+}
+export interface PlotLand {
+  base: GridRectangle;
+  count: number;
+}
+export interface RoomGrid extends GridRectangle {
+  land?: PlotLand;
+}
+export interface PlotAddress {
+  x: number;
+  y: number;
+}
+export interface PlotClaim extends PlotAddress {
+  ordinal: number;
+}
+export const LARGE_GRID: Readonly<RoomGrid> = { width: 200, height: 128 };
+export const GRID: Readonly<RoomGrid> = { width: 64, height: 40 };
 /** Default visible Away grace after the last authenticated player contact. */
 export const AWAY_MS = 5 * 60_000;
 /** Lost connections retain the same inactive display grace as backgrounding. */
@@ -30,6 +51,7 @@ export interface Admission {
   iat: number;
   exp: number;
   world?: RoomWorld;
+  worldRevision?: { instance: number; revision: number };
   profilePolicy?: { v: 1; locked: boolean; blocked: string[] };
   /** Directory-issued, room-scoped identity for restoring position; never public presence. */
   returnKey?: string;
@@ -48,6 +70,7 @@ export interface RoomTravel {
 }
 /** Collision, portal, spawn, and travel data for one floor. */
 export interface RoomFloorGeometry {
+  grid?: RoomGrid;
   travels?: RoomTravel[];
   blocked: number[];
   portals: [number, number][];
@@ -71,7 +94,8 @@ export interface RoomProfile {
   model: string | null;
 }
 export type RoomEvent =
-  | { type: 'scene-committed' | 'coins-committed' | 'room-updated' }
+  | { type: 'scene-committed'; grid?: RoomGrid }
+  | { type: 'coins-committed' | 'room-updated' }
   | { type: 'soundboard'; clipId: string }
   | { type: 'interaction'; target: string; interaction: 'press' | 'hurt' };
 /** Compact player state used by room snapshots and deltas. */
@@ -85,6 +109,7 @@ export interface Player {
   connected: boolean;
   away?: boolean;
   profileRevision?: number;
+  activity?: string;
   typingText?: string;
   voiceOn?: boolean;
   teleported?: boolean;
@@ -95,10 +120,12 @@ export type RoomMessage =
   | {
       type: 'welcome';
       movementCodec: 1;
+      grid?: RoomGrid;
       v: 1;
       self: string;
       revision: number;
       players: Player[];
+      agentActivity?: true;
       soundboardUnknownIds?: 'ignore';
       floors?: true;
       observer?: true;
@@ -131,7 +158,7 @@ export type ClientMessage =
   | { type: 'profile'; profile: RoomProfile }
   | { type: 'profile-request'; id: string }
   | { type: 'profile-ack'; id: string; revision: number }
-  | { type: 'status'; text: string; voiceOn: boolean }
+  | { type: 'status'; text: string; voiceOn: boolean; activity?: string }
   | { type: 'event'; event: RoomEvent }
   | { type: 'ack'; revision: number }
   | { type: 'ping' }

@@ -4,13 +4,13 @@ import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
-import { Client } from '@modelcontextprotocol/client';
+import { Client, InMemoryTransport } from '@modelcontextprotocol/client';
 import { StdioClientTransport } from '@modelcontextprotocol/client/stdio';
 import { mcpTools, runAgentSession } from './runtime.mjs';
 import { parseAgentConfig, validateEndpoint } from './runner-config.mjs';
-import { createModelPolicy } from './model-policy.mjs';
+import { ownerWorkHandler } from './world-work.mjs';
+import { createModelPolicy, withDirectedChat } from './model-policy.mjs';
 import { ScapeAgent } from './transport.mjs';
-import { runAgentPresence } from './presence.mjs';
 import {
   createWorldBehavior,
   createBehaviorMemory,
@@ -35,13 +35,16 @@ export async function runAgent({
   directory = process.cwd(),
   origin,
   signal,
+  embeddedMcp = false,
   log = console.log,
   config: suppliedConfig,
   apiKey: suppliedKey,
   decisionApiKey,
   token: suppliedToken,
+  useVerifiedSkills = true,
   assetDirectory,
   memoryDirectory,
+  conversationHandoff,
   onState = () => {},
   onEvent = () => {},
   onControls = () => {},
@@ -101,9 +104,11 @@ export async function runAgent({
     stop = () => shutdown.abort();
   signal?.addEventListener('abort', stop, { once: true });
   if (signal?.aborted) stop();
-  for (const name of ['SIGINT', 'SIGTERM']) process.once(name, stop);
+  const processSignals = embeddedMcp && signal ? [] : ['SIGINT', 'SIGTERM'];
+  for (const name of processSignals) process.once(name, stop);
   const client = new Client({ name: 'scape-persistent-agent', version: '0.1.0' });
-  let decision, encounterStore, replyTrace, noteStore, currentAgent;
+  let embeddedServer;
+  let decision, encounterStore, replyTrace, noteStore, currentAgent, runnerTools;
   try {
     shutdown.signal.throwIfAborted();
     if (config.logging.traceReplies)
@@ -130,18 +135,25 @@ export async function runAgent({
         onDiagnostic: diagnostic,
       });
     onState('connecting');
-    await client.connect(
-      new StdioClientTransport({
-        command: process.execPath,
-        args: [fileURLToPath(new URL('./cli.mjs', import.meta.url)), gameOrigin],
-        env: {
-          ...(token ? { SCAPE_AGENT_TOKEN: token } : {}),
-          ...(assets ? { SCAPE_AGENT_ASSET_DIR: path.resolve(base, assets) } : {}),
-        },
-        stderr: 'pipe',
-      }),
-    );
-    const tools = mcpTools(client);
+    if (embeddedMcp) {
+      const { createScapeMcpServer } = await import('./server.mjs');
+      embeddedServer = createScapeMcpServer({ origin: gameOrigin, token, assetDirectory: assets });
+      const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+      await embeddedServer.server.connect(serverTransport);
+      await client.connect(clientTransport);
+    } else
+      await client.connect(
+        new StdioClientTransport({
+          command: process.execPath,
+          args: [fileURLToPath(new URL('./cli.mjs', import.meta.url)), gameOrigin],
+          env: {
+            ...(token ? { SCAPE_AGENT_TOKEN: token } : {}),
+            ...(assets ? { SCAPE_AGENT_ASSET_DIR: path.resolve(base, assets) } : {}),
+          },
+          stderr: 'pipe',
+        }),
+      );
+    const tools = (runnerTools = mcpTools(client));
     if (!token) {
       const pair = await tools.call(
         'scape_pair',
@@ -200,6 +212,7 @@ export async function runAgent({
     const createAgent = context => {
       if (policyFactory) return policyFactory(context);
       const policy = createModelPolicy({
+        useVerifiedSkills,
         config,
         toolDefinitions: shared ? [...toolDefinitions, behaviorTool, taskTool] : toolDefinitions,
         apiKey,
@@ -207,6 +220,7 @@ export async function runAgent({
         onStatus: log,
         onState,
         budget,
+        conversationHandoff,
         onEvent: emit,
         onReplyTrace: record => replyTrace?.write(record),
         instructions: shared ? behaviorInstructions : '',
@@ -216,18 +230,57 @@ export async function runAgent({
             config,
             context,
             policy,
+            useVerifiedSkills,
             memory: memoryFor(context.observation.room),
             decision,
             onDiagnostic: diagnostic,
             onEvent: event => (event.type === 'memory_changed' ? refreshMemory() : emit(event)),
           })
-        : policy;
-      return currentAgent;
+        : withDirectedChat(policy);
+      const social = currentAgent;
+      const work = ownerWorkHandler({
+        onDiagnostic: diagnostic,
+        getObservation: () => context.observation,
+        useVerifiedSkills,
+        onSkill: name => emit({ type: 'skill', name }),
+        onSkillAttempt: name => emit({ type: 'skill_attempt', name }),
+        openActivity: context.openActivity,
+        mayReportWork: job => social.mayReportWork?.(job) ?? true,
+        priorDisplaysForJob: job => social.priorDisplaysForJob?.(job),
+        priorMovesForJob: job => social.priorMovesForJob?.(job),
+        priorScoreForJob: job => social.priorScoreForJob?.(job),
+        priorDesignForJob: (job, revision) => social.priorDesignForJob?.(job, revision),
+        priorRideForJob: (job, revision) => social.priorRideForJob?.(job, revision),
+        onFinished: (...result) => social.buildFinished?.(...result),
+        tools: context.tools,
+        config,
+        apiKey,
+        budget,
+        signal: context.signal,
+        log,
+      });
+      return {
+        ...social,
+        onObservation(state, events, ctx) {
+          social.onObservation?.(state, events, ctx);
+          work(
+            state.worldWorkPending === true,
+            state.players.find(p => p.cancelledWork)?.cancelledWork,
+          );
+        },
+      };
     };
     await recoverConnection({
       signal: shutdown.signal,
       onRetry: (milliseconds, error) => {
         onState('recovering');
+        void tools
+          .call(
+            'scape_world_status',
+            { runnerState: 'reconnecting' },
+            { signal: AbortSignal.any([shutdown.signal, AbortSignal.timeout(1000)]) },
+          )
+          .catch(() => {});
         log(connectionRetryMessage(error, milliseconds));
       },
       connect: async () => {
@@ -244,17 +297,7 @@ export async function runAgent({
         return entry.observation;
       },
       run: initialObservation =>
-        shared
-          ? runAgentPresence({
-              tools,
-              initialObservation,
-              signal: shutdown.signal,
-              createAgent,
-              sleepAfterMs: config.behavior.sleepAfterMs,
-              wakeIntervalMs: config.behavior.wakeIntervalMs,
-              onState,
-            })
-          : runAgentSession({ tools, initialObservation, signal: shutdown.signal, createAgent }),
+        runAgentSession({ tools, initialObservation, signal: shutdown.signal, createAgent }),
     });
   } catch (error) {
     if (!shutdown.signal.aborted) {
@@ -268,10 +311,21 @@ export async function runAgent({
   } finally {
     stop();
     signal?.removeEventListener('abort', stop);
-    for (const name of ['SIGINT', 'SIGTERM']) process.removeListener(name, stop);
+    for (const name of processSignals) process.removeListener(name, stop);
     onState('leaving');
     try {
-      await client.close();
+      await runnerTools
+        ?.call(
+          'scape_world_status',
+          { runnerState: 'offline' },
+          { signal: AbortSignal.timeout(1000) },
+        )
+        .catch(() => {});
+      try {
+        await client.close();
+      } finally {
+        await embeddedServer?.close();
+      }
     } finally {
       try {
         await decision?.close();

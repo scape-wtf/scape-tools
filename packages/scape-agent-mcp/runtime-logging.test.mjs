@@ -58,3 +58,52 @@ test('standard mode emits only allowlisted dashboard metadata without printing d
   ]);
   assert.deepEqual(lines, []);
 });
+
+test('planner diagnostics expose timing and known tools and omit provider text and arguments', () => {
+  const events = [];
+  const diagnostic = createRuntimeLogger({}, undefined, event => events.push(event));
+  diagnostic('world_work_plan', {
+    attempt: 2,
+    phase: 'failed',
+    durationMs: 1500,
+    inputBytes: 4000,
+    toolName: 'place_layout',
+    reason: 'invalid_edit',
+    arguments: 'private scene',
+  });
+  diagnostic('world_work_plan', { toolName: 'private scene', reason: 'private message' });
+  assert.deepEqual(events, [
+    {
+      type: 'diagnostic',
+      event: 'world_work_plan',
+      attempt: 2,
+      phase: 'failed',
+      durationMs: 1500,
+      inputBytes: 4000,
+      toolName: 'place_layout',
+      reason: 'invalid_edit',
+    },
+    { type: 'diagnostic', event: 'world_work_plan' },
+  ]);
+});
+
+test('design diagnostics identify bounded plan actions without carrying their arguments', () => {
+  const actions = [
+    'arrange_gathering',
+    'expand_gathering',
+    'repeat_station',
+    'furnish_draft',
+    'amend_design',
+    'design_motion_route',
+    'place_furnished_structures',
+    'use_general_editor',
+  ];
+  const events = [];
+  const diagnostic = createRuntimeLogger({}, undefined, e => events.push(e));
+  for (const action of actions)
+    diagnostic('world_work_plan', { toolName: action, arguments: 'private room' });
+  assert.deepEqual(
+    events,
+    actions.map(toolName => ({ type: 'diagnostic', event: 'world_work_plan', toolName })),
+  );
+});

@@ -183,13 +183,12 @@ test('conversation key reuse is offered only between official OpenRouter endpoin
   }
 });
 
-test('FR-153: guided setup accepts and preserves zero as unlimited', async t => {
+test('FR-580: guided setup defaults to unlimited and preserves a saved request budget', async t => {
   const directory = await temp(t);
   const ui = fakeUI({
     'Model provider': 'openrouter',
     'Tool-capable model ID': 'fixture-model',
     'API key (hidden)': 'FIXTURE_KEY',
-    'Maximum model requests per run': '0',
   });
   const profile = await configureProfile({ directory, ui, env: {} });
   assert.equal(profile.config.limits.maxModelCalls, 0);
@@ -197,6 +196,14 @@ test('FR-153: guided setup accepts and preserves zero as unlimited', async t => 
   const again = await configureProfile({ previous: profile, directory, ui: fakeUI(), env: {} });
   assert.equal(again.config.limits.maxModelCalls, 0);
   assert.equal((await readProfile(directory)).config.limits.maxModelCalls, 0);
+  const capped = await configureProfile({
+    previous: again,
+    directory,
+    ui: fakeUI({ 'Maximum model requests per run': '200' }),
+    env: {},
+  });
+  const saved = await configureProfile({ previous: capped, directory, ui: fakeUI(), env: {} });
+  assert.equal(saved.config.limits.maxModelCalls, 200);
 });
 
 test('changing endpoint discards provider key and changing Scape host discards grant', async t => {
@@ -233,6 +240,7 @@ test('one owner process per profile; dead process locks recover and status is re
   await writeFile(
     path.join(directory, 'agent.lock'),
     JSON.stringify({ pid: 2147483647, id: 'dead' }),
+    { mode: 0o600 },
   );
   const again = await lockProfile(directory);
   await again();

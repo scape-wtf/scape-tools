@@ -64,6 +64,21 @@ export const htmlPanel = defineObject<TerminalState>({
           },
         ]
       : [],
+    webForm: {
+      description: state.solved
+        ? 'Signal restored.'
+        : 'Count the sides of a triangle, a single point, the sides of a square, and a pair of lines, in order.',
+      fields: [{ id: 'code', label: 'Four-digit code', value: '', maxLength: 4 }],
+      controls: [
+        {
+          id: 'submit',
+          label: 'Submit code',
+          disabled: state.solved === true,
+          fields: ['code'],
+          action: { name: 'submit', payload: {} },
+        },
+      ],
+    },
     webData: { solved: state.solved === true },
   }),
 });

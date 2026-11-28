@@ -8,6 +8,7 @@ export class AgentBridge {
   #hasSession = false;
   #closed = false;
   #latest;
+  #runnerSession;
   #unwatch;
   #timer;
   #lastTool = 0;
@@ -103,6 +104,7 @@ export class AgentBridge {
           throw new Error('Entry was cancelled.');
         }
         this.#latest = observation;
+        this.#runnerSession = observation.sessionId;
         this.#failure = undefined;
         this.#active = true;
         this.#lastTool = Date.now();
@@ -179,11 +181,11 @@ export class AgentBridge {
       { signal },
     );
   }
-  moveTo(x, y, floor, id, signal) {
+  moveTo(x, y, floor, id, signal, avoidObjects) {
     return this.#queue(
       async () => {
         this.#assertActive();
-        return { ...(await this.#client.moveTo(x, y, floor, id)), commandId: id };
+        return { ...(await this.#client.moveTo(x, y, floor, id, avoidObjects)), commandId: id };
       },
       { signal },
     );
@@ -199,8 +201,10 @@ export class AgentBridge {
   }
   avatar(args, signal) {
     return this.#queue(
-      async () => {
+      async epoch => {
         const status = await this.#client.pairingStatus();
+        if (this.#closed || epoch !== this.#epoch || signal?.aborted)
+          throw new Error('Avatar change was cancelled before dispatch.');
         if (!status.approved) throw new Error('Approve pairing before setting an avatar.');
         return this.#client.avatar(args);
       },
@@ -216,8 +220,12 @@ export class AgentBridge {
       { signal },
     );
   }
-  worldStatus(signal) {
-    return this.#queue(() => this.#client.action('world-status'), { signal });
+  worldStatus(signal, runnerState) {
+    const runnerSession = this.#runnerSession;
+    return this.#queue(
+      () => this.#client.action('world-status', runnerState ? { runnerState, runnerSession } : {}),
+      { signal },
+    );
   }
   stop(id, signal) {
     // Drop queued intent; one request already in flight finishes before stop is sent.

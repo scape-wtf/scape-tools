@@ -9,7 +9,7 @@ import { tmpdir } from 'node:os';
 import { setTimeout as delay } from 'node:timers/promises';
 import { Client } from '@modelcontextprotocol/client';
 import { StdioClientTransport } from '@modelcontextprotocol/client/stdio';
-import { AGENT_NAME_MAX_LENGTH, GRID, MAX_STATUS_TEXT_LENGTH } from './contracts.mjs';
+import { AGENT_NAME_MAX_LENGTH, MAX_STATUS_TEXT_LENGTH } from './contracts.mjs';
 const script = fileURLToPath(new URL('./cli.mjs', import.meta.url));
 const until = async read => {
   for (let i = 0; i < 40; i++) {
@@ -133,6 +133,8 @@ for (const umbrella of [false, true]) {
         });
         const tools = await client.listTools();
         assert.deepEqual(tools.tools.map(tool => tool.name).sort(), [
+          'scape_acknowledge_chat',
+          'scape_activity',
           'scape_approach',
           'scape_avatar_catalog',
           'scape_avatar_files',
@@ -140,6 +142,7 @@ for (const umbrella of [false, true]) {
           'scape_expression',
           'scape_follow',
           'scape_guide',
+          'scape_inspect_gizmo',
           'scape_interact',
           'scape_leave',
           'scape_move_to',
@@ -149,7 +152,9 @@ for (const umbrella of [false, true]) {
           'scape_speak',
           'scape_step',
           'scape_stop',
+          'scape_use_gizmo',
           'scape_world_status',
+          'scape_world_work',
         ]);
         const call = async (name, args = {}) => {
           const result = await client.callTool({ name, arguments: args });
@@ -169,12 +174,27 @@ for (const umbrella of [false, true]) {
         assert.equal((await call('scape_enter')).structuredContent.entered, true);
         await until(() => requests.some(r => r.action === 'observe'));
         assert.equal((await call('scape_observe')).structuredContent.players[0].text, 'Hello');
+        const target = 'a'.repeat(64),
+          choice = 'b'.repeat(64);
+        assert.equal((await call('scape_inspect_gizmo', { target })).isError, undefined);
+        assert.equal(
+          (await call('scape_use_gizmo', { target, choice, values: { greeting: 'Hello' } }))
+            .isError,
+          undefined,
+        );
+        assert.deepEqual(requests.find(r => r.action === 'use-gizmo').value.values, {
+          greeting: 'Hello',
+        });
         const before = requests.length;
         assert.equal(
-          (await call('scape_move_to', { x: GRID.width, y: 3, floor: 0 })).isError,
+          (await call('scape_use_gizmo', { target, choice, action: 'reset' })).isError,
           true,
         );
-        assert.equal((await call('scape_step', { x: 0, y: GRID.height, floor: 0 })).isError, true);
+        assert.equal(
+          (await call('scape_move_to', { x: Number.MAX_SAFE_INTEGER + 1, y: 3, floor: 0 })).isError,
+          true,
+        );
+        assert.equal((await call('scape_step', { x: 0, y: 0.5, floor: 0 })).isError, true);
         await assert.rejects(
           call('scape_place_object', { x: 8, y: 8, floor: 0, sceneRevision: 0, emoji: '#' }),
           /not found/i,
@@ -193,7 +213,7 @@ for (const umbrella of [false, true]) {
             .isError,
           undefined,
         );
-        assert.equal((await call('scape_move_to', { x: 4, y: 3, floor: 0 })).isError, undefined);
+        assert.equal((await call('scape_move_to', { x: -4, y: 83, floor: 0 })).isError, undefined);
         for (const name of ['scape_object_catalog', 'scape_place_object', 'scape_remove_object'])
           await assert.rejects(
             call(name, { x: 8, y: 8, floor: 0, emoji: '🌲', sceneRevision: 0 }),
@@ -259,7 +279,7 @@ for (const umbrella of [false, true]) {
         JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }) + '\n',
       );
       const listed = await request(2, 'tools/list', {});
-      assert.equal(listed.result.tools.length, 17);
+      assert.equal(listed.result.tools.length, 22);
       const exited = new Promise(resolve => child.once('exit', resolve));
       child.stdin.end();
       assert.equal(await exited, 0);

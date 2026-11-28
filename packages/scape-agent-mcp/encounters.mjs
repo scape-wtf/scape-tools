@@ -1,6 +1,7 @@
 import { mkdir, lstat, open, rename, unlink } from 'node:fs/promises';
 import { constants } from 'node:fs';
 import path from 'node:path';
+import { acquirePrivateProcessLock } from './process-lock.mjs';
 import { createHash, randomUUID } from 'node:crypto';
 const retention = 30 * 86400000,
   maxRecords = 4096,
@@ -110,42 +111,15 @@ function prune(data, now) {
     if (!Object.keys(scope.records).length) delete data.scopes[id];
 }
 async function acquire(directory) {
-  const file = path.join(directory, 'encounters.lock'),
-    id = randomUUID();
-  for (let attempt = 0; attempt < 2; attempt++) {
-    let handle;
-    try {
-      handle = await open(file, 'wx', 0o600);
-    } catch (error) {
-      if (error.code !== 'EEXIST') throw privateError();
-      const owner = await readJSON(file);
-      let alive = false;
-      if (Number.isSafeInteger(owner?.pid) && owner.pid > 0)
-        try {
-          process.kill(owner.pid, 0);
-          alive = true;
-        } catch (e) {
-          alive = e.code === 'EPERM';
-        }
-      if (alive)
-        throw new Error(
-          'Encounter memory is in use. Stop the other agent before changing or opening it.',
-        );
-      await unlink(file).catch(e => {
-        if (e.code !== 'ENOENT') throw privateError();
-      });
-      continue;
-    }
-    try {
-      await handle.writeFile(JSON.stringify({ id, pid: process.pid }));
-    } finally {
-      await handle.close();
-    }
-    return async () => {
-      if ((await readJSON(file))?.id === id) await unlink(file);
-    };
+  try {
+    return await acquirePrivateProcessLock(path.join(directory, 'encounters.lock'));
+  } catch (error) {
+    if (error.code === 'process_lock_in_use')
+      throw new Error(
+        'Encounter memory is in use. Stop the other agent before changing or opening it.',
+      );
+    throw privateError();
   }
-  throw new Error('Encounter memory is in use. Try again after the other command finishes.');
 }
 /** Owner-side encounter metadata only. No names, messages, credentials or inferred facts. */
 export async function openEncounterMemory({

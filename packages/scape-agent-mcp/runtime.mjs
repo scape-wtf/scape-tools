@@ -3,11 +3,13 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { connectionDetails, connectionFailure, recoveryDelay } from './recovery.mjs';
 
 const actions = new Set([
+  'scape_activity',
   'scape_speak',
   'scape_move_to',
   'scape_step',
   'scape_stop',
   'scape_interact',
+  'scape_use_gizmo',
   'scape_expression',
   'scape_follow',
   'scape_approach',
@@ -41,7 +43,9 @@ export function mcpTools(client) {
 /** Local snapshot differ, not a durable message inbox. Baseline existing bubbles. */
 export class AgentActivity {
   #previous;
+  #gizmoSequence = 0;
   #speech = new Map();
+  #directed = new Set();
   update(state) {
     const previous = this.#previous;
     if (previous && previous.sessionId !== state.sessionId)
@@ -59,12 +63,16 @@ export class AgentActivity {
       const pending = changed || (old?.pending ?? !player.settled);
       if (
         ready &&
-        old &&
-        pending &&
+        (player.directedMessage ? !this.#directed.has(player.directedMessage) : old && pending) &&
         player.settled &&
         player.text.trim() &&
-        !['…', '...'].includes(player.text.trim())
+        (player.directedMessage || !['…', '...'].includes(player.text.trim()))
       ) {
+        if (player.directedMessage) {
+          this.#directed.add(player.directedMessage);
+          if (this.#directed.size > 512)
+            this.#directed.delete(this.#directed.values().next().value);
+        }
         events.push({ type: 'speech', player: { ...player } });
       }
       this.#speech.set(player.id, {
@@ -72,6 +80,11 @@ export class AgentActivity {
         text: player.text,
         pending: !ready || !player.settled ? pending : false,
       });
+    }
+    for (const interaction of state.gizmoActivity ?? []) {
+      if (ready && wasReady && interaction.sequence > this.#gizmoSequence)
+        events.push({ type: 'gizmo', interaction });
+      this.#gizmoSequence = Math.max(this.#gizmoSequence, interaction.sequence);
     }
     if (ready && wasReady) {
       const before = new Set((previous.roster ?? previous.players).map(player => player.id));
@@ -154,6 +167,8 @@ export async function runAgentSession({
       const combined = options.signal
         ? AbortSignal.any([controller.signal, options.signal])
         : controller.signal;
+      // Model and policy world-status queries are read-only. Runner lifecycle owns health reports.
+      if (name === 'scape_world_status') args = {};
       const text = name === 'scape_speak' ? args.text : name === 'scape_stop' ? '' : undefined;
       const version = text === undefined ? undefined : ++textVersion;
       const previousText = displayedText,
@@ -177,15 +192,62 @@ export async function runAgentSession({
         // Stop all decisions immediately on transport/access loss. The owner
         // runner may re-enter only after checking the current grant again.
         const rejectedEdit =
-          ['scape_place_object', 'scape_remove_object'].includes(name) &&
-          ['editing_not_granted', 'edit_forbidden'].includes(error.code);
+          ['scape_place_object', 'scape_remove_object', 'scape_world_work'].includes(name) &&
+          ['editing_not_granted', 'edit_forbidden', 'invalid_edit', 'protected_object'].includes(
+            error.code,
+          );
         if (connectionFailure(error) || ([401, 403].includes(error.status) && !rejectedEdit))
           fail(error);
         throw error;
       }
     },
   };
+  // The world job outlives the turn that submitted it. Each producer owns its
+  // own lease so finishing an older phase cannot clear another producer's work.
+  const activityOwners = new Map();
+  let publishedActivity = '',
+    activityQueue = Promise.resolve();
+  const publishActivity = () => {
+    if (!observation.limits?.agentActivity || controller.signal.aborted) return Promise.resolve();
+    activityQueue = activityQueue
+      .then(async () => {
+        if (controller.signal.aborted) return;
+        const next =
+          ['work', 'task', 'handoff', 'turn']
+            .map(key => activityOwners.get(key)?.value)
+            .find(Boolean) ?? '';
+        if (publishedActivity === next) return;
+        await scopedTools.call('scape_activity', { activity: next });
+        publishedActivity = next;
+      })
+      .catch(() => {}); // A presentation failure must not interrupt an accepted action.
+    return activityQueue;
+  };
+  const openActivity = channel => {
+    const owner = { value: '' };
+    activityOwners.set(channel, owner);
+    return {
+      update(value) {
+        if (activityOwners.get(channel) !== owner) return Promise.resolve();
+        owner.value = value;
+        return publishActivity();
+      },
+      close() {
+        if (activityOwners.get(channel) !== owner) return Promise.resolve();
+        activityOwners.delete(channel);
+        return publishActivity();
+      },
+    };
+  };
+  let turnActivity;
   const context = {
+    openActivity,
+    clearActivities() {
+      activityOwners.clear();
+      turnActivity = undefined;
+      thinking = false;
+      return publishActivity();
+    },
     tools: scopedTools,
     signal: controller.signal,
     stop,
@@ -196,6 +258,17 @@ export async function runAgentSession({
       thinking = value;
       if (controller.signal.aborted || observation.status !== 'connected' || !observation.self)
         return;
+      if (observation.limits?.agentActivity) {
+        if (value) {
+          turnActivity ??= openActivity('turn');
+          await turnActivity.update('thinking');
+        } else {
+          const prior = turnActivity;
+          turnActivity = undefined;
+          await prior?.close();
+        }
+        return;
+      }
       if (value && !displayedText) await scopedTools.call('scape_speak', { text: '…' });
       else if (!value && displayedText === '…') await scopedTools.call('scape_speak', { text: '' });
     },
@@ -251,13 +324,24 @@ export async function runAgentSession({
         },
       },
     };
+    const reportAvailability = runnerState =>
+      tools
+        .call(
+          'scape_world_status',
+          { runnerState },
+          {
+            signal: AbortSignal.any([turnSignal, AbortSignal.timeout(1000)]),
+          },
+        )
+        .catch(() => {});
     // Catch provider failures even after shutdown; never allow a late turn to act.
     void Promise.resolve()
       .then(() => {
         turnSignal.throwIfAborted();
         return agent.onTurn({ observation, events: batch }, turnContext);
       })
-      .then(() => {
+      .then(async () => {
+        if (providerFailures) await reportAvailability('online');
         providerFailures = 0;
       })
       .catch(async error => {
@@ -266,10 +350,17 @@ export async function runAgentSession({
           fail(error);
           return;
         }
+        await reportAvailability('provider_trouble');
         // Keep observing during cooldown; replay activity, never dispatched tools.
         events = latestEvents([...batch, ...events]);
         try {
-          await delay(recoveryDelay(providerFailures++), undefined, { signal: turnSignal });
+          const retry = batch.some(e => e.type === 'speech') ? openActivity('turn') : undefined;
+          try {
+            await retry?.update('retrying');
+            await delay(recoveryDelay(providerFailures++), undefined, { signal: turnSignal });
+          } finally {
+            await retry?.close();
+          }
         } catch {
           // A stop, disconnect or social interruption cancels the cooldown.
         }
@@ -299,7 +390,13 @@ export async function runAgentSession({
     const changes = activity.update(state);
     // Remove queued speech which is no longer visible/authorized in the current snapshot.
     const visible = new Set(state.players.map(player => player.id));
-    events = events.filter(event => event.type !== 'speech' || visible.has(event.player.id));
+    events = events.filter(event =>
+      event.type === 'gizmo'
+        ? state.gizmoActivity?.some(
+            interaction => interaction.sequence === event.interaction.sequence,
+          )
+        : event.type !== 'speech' || visible.has(event.player.id),
+    );
     if (agent.onTurn) {
       events.push(...changes);
       if (providerFailures) events = latestEvents(events);

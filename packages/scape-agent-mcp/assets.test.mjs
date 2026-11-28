@@ -18,8 +18,11 @@ test('MCP avatar files are limited to the operator-selected folder and bounded f
     for (const name of ['../private.png', '/tmp/private.png', 'secret.txt', 'link.png'])
       await assert.rejects(files.read(name, 'image'));
     await assert.rejects(files.read('fox.png', 'glb'));
-    await writeFile(path.join(root, 'huge.glb'), Buffer.alloc(512 * 1024 + 1));
-    await assert.rejects(files.read('huge.glb', 'glb'), /512/);
+    const model = Buffer.alloc(512 * 1024 + 1);
+    await writeFile(path.join(root, 'companion.glb'), model);
+    assert.equal(await files.read('companion.glb', 'glb'), model.toString('base64'));
+    await writeFile(path.join(root, 'huge.glb'), Buffer.alloc(4 * 1024 * 1024 + 1));
+    await assert.rejects(files.read('huge.glb', 'glb'), /size limit/);
     assert.deepEqual(await avatarFiles().list(), { assets: [] });
   } finally {
     await rm(root, { recursive: true, force: true });

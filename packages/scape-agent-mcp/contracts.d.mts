@@ -22,6 +22,10 @@ export interface AgentSceneObject {
   y: number;
   /** Public object emoji. */
   emoji: string;
+  /** Public catalog label. Inspect this object for participant controls. */
+  gizmoLabel?: string;
+  /** The installed gizmo supports entering its cell through the normal movement authority. */
+  stepTarget?: true;
   /** Floor containing the object. */
   floor?: 0 | 1;
   /** Whether this object marks an entry point. */
@@ -45,6 +49,13 @@ export interface AgentSceneObject {
 }
 /** Bounded scene summary supplied to an agent; it is not raw room state. */
 export interface AgentScene {
+  /** Row-major collision window on the current floor, in absolute world coordinates. */
+  grid?: {
+    width: number;
+    height: number;
+    minX?: number;
+    minY?: number;
+  };
   /** Blocked cell indexes for the active floor. */
   blocked: number[];
   /** Public objects visible to the agent. */
@@ -85,8 +96,32 @@ export interface AgentPursuit {
   status: 'moving' | 'holding' | 'arrived' | 'stopped' | 'lost' | 'blocked' | 'timed_out';
   expiresAt: number;
 }
+/** Public actions actually witnessed nearby during this membership. Sequence is local to the observer. */
+export type AgentGizmoActivity = AgentPosition & {
+  sequence: number;
+  at: number;
+  actor: string;
+  emoji: string;
+} & (
+    | {
+        kind: 'action';
+        action: string;
+        face?: number;
+      }
+    | {
+        kind: 'step';
+        note?: string;
+        sound?: string;
+      }
+  );
 /** Snapshot delivered by the external agent gateway. */
 export interface AgentObservation {
+  /** Short-lived public interactions on the observer’s current floor. */
+  gizmoActivity?: AgentGizmoActivity[];
+  /** The world owner assigned work to this agent. */
+  worldWorkPending?: boolean;
+  /** The authenticated owner has granted this agent world-edit privileges. */
+  worldEditor?: boolean;
   protocol: 1;
   sessionId: string;
   revision: number;
@@ -106,6 +141,19 @@ export interface AgentObservation {
       name: string;
       text: string;
       textRevision: number;
+      /** Stable delivery ID for a message explicitly sent to this agent visit. */
+      directedMessage?: string;
+      editRequest?: string;
+      /** Saved assignment outcome for the authenticated owner on this floor. */
+      lastBuildResult?: {
+        status: 'working' | 'blocked' | 'complete' | 'cancelled';
+        step: number;
+        changed: boolean;
+        undone: boolean;
+      };
+      projectSelection?: true;
+      /** The current owner bubble cancelled this agent’s active world assignment. */
+      cancelledWork?: string;
       settled: boolean;
     }
   >;
@@ -138,6 +186,7 @@ export interface AgentObservation {
     expressions?: string[];
   };
   limits: {
+    agentActivity?: boolean;
     radius: number;
     heartbeatMs: number;
     idleTimeoutMs: number;
@@ -172,3 +221,10 @@ export interface AgentObjectCatalog {
 }
 /** Single pictograph, joined emoji, flag or keycap; text is not a world sprite. */
 export declare const AGENT_OBJECT_EMOJI: RegExp;
+export type AgentRunnerPhase =
+  'unknown' | 'online' | 'offline' | 'sleeping' | 'reconnecting' | 'provider_trouble';
+export interface AgentRunnerAvailability {
+  phase: AgentRunnerPhase;
+  /** Server time of the most recent runner contact in this pairing. */
+  lastSeen: number | null;
+}

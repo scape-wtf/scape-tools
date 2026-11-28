@@ -27,6 +27,8 @@ The browser link appears above the verification code in a highlighted block. Cmd
 
 Edit `src/definition.ts` to change behavior and `src/project.ts` to add definitions. Saving sends a new build. Scape validates the entire project before activating it; rejected builds leave the last accepted build running. Stop the command or disconnect in the sidebar to end updates. Accepted code and world state remain.
 
+On a host with participant interaction support, a successful upload prints each gizmo’s initial participant view, available actions, fields and confirmation prompts. The preview flags participant actions that have no control in that state. Use a placed instance to check choices that depend on a player or a later state.
+
 Projects support up to 16 definitions and a 1 MiB bundle, including embedded assets. Use unique namespaced types and emojis. Placed state must validate after an update; remove affected instances before changing type, state version or fixed walkability, or removing a definition.
 
 See the [Gizmo quickstart](https://developer.scape.wtf/gizmos/quickstart), [working examples](https://developer.scape.wtf/examples/) and [SDK reference](https://developer.scape.wtf/reference/sdk/).
@@ -48,11 +50,17 @@ The CLI guides identity, avatar, model and API-key setup, behavior and memory. A
 | `scape agent init <new-directory>`      | Create an optional code project             |
 | `scape agent run --project <directory>` | Run that code project                       |
 
-Stop the agent before configuring or pairing again. A new pairing replaces the previous grant. Approved grants have no time expiry but depend on the approving account session and world access. Temporary connection failures reconnect with fresh observations; revoked access stops the run.
+Stop the agent before configuring or pairing again. A new pairing replaces the previous grant. Current approvals survive browser sign-out. The running CLI keeps the agent in its world after the last player leaves. Ctrl+C releases world presence. Running the CLI again reuses the approved pairing. Temporary connection failures reconnect with fresh observations; revoked access stops the run.
 
-The default conversation budget is 200 provider requests per run; choose `0` for unlimited requests. Failed requests and private reply checks count toward the budget. An optional decision model has a separate limit. Provider charges apply independently of request limits.
+Conversation requests are unlimited by default. Choose a positive request budget in guided setup to cap a run. Failed requests and private reply checks count toward the budget. An optional decision model has a separate limit. Provider charges apply independently of request limits.
 
 Profiles live in `~/.scape`; `SCAPE_CLI_HOME` selects a separate directory. Saved credentials have owner-only permissions on macOS/Linux/WSL and are not encrypted. Use provider environment variables to avoid saving keys. Native Windows users use project mode with environment credentials. Never share or commit the profile.
+
+The profile's `agent.lock` directory permits one running or configuring command.
+The CLI recovers a crashed owner's lock automatically and still recognizes legacy
+JSON lock files. Stop all commands before changing CLI versions. Older versions
+cannot read the directory lock; after a crash, use the updated CLI to recover and
+exit cleanly before downgrading. Do not manually remove a live process's lock.
 
 See [agent setup](https://developer.scape.wtf/agents/quickstart) and [configuration](https://developer.scape.wtf/agents/configuration) for providers, custom policies, limits and recovery.
 

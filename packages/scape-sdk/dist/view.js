@@ -2,6 +2,13 @@ import { ACTION_ICONS, ACTION_BUTTON_PRESETS } from './actionButtons.js';
 import { boundedJsonData, exactKeys, jsonData, record, } from './api.js';
 /** The same bounded view contract is used for bundled and uploaded definitions. */
 export function validObjectView(value) {
+    if (record(value) && value.webForm !== undefined) {
+        const form = value.webForm;
+        if (!record(form) ||
+            !exactKeys(form, ['description', 'fields', 'controls']) ||
+            !validObjectView({ ...form, title: '' }))
+            return false;
+    }
     if (!record(value) ||
         Object.hasOwn(value, 'web') ||
         (value.webData !== undefined &&

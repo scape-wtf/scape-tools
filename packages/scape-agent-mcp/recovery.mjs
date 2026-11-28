@@ -12,12 +12,15 @@ const operations = new Set([
   'leave',
   'step',
   'interact',
+  'inspect-gizmo',
+  'use-gizmo',
   'expression',
   'follow',
   'approach',
   'guide',
   'avatar-catalog',
   'world-status',
+  'world-work',
 ]);
 const reasons = {
   request_timeout: 'Scape request timed out after 10s.',
