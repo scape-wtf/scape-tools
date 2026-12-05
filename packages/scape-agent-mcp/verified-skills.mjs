@@ -351,14 +351,17 @@ export function skillTools(view) {
     tools.push(
       tool(
         'build_conveyor_route',
-        'Build a straight route of new surface gizmos on belts in travel order. For a musical conveyor, supply the exact notes. Omit x and y for a nearby clear route. For a specified location, x,y are the first note. Use for a new route only.',
+        'Build a new route of surface gizmos on belts in exact travel order. Default shape straight supports 1–21 cells. For longer routes choose shape folded (1–127 cells) and span 2–19 cells per row: alternating rows advance perpendicular to the initial belt, turning right (clockwise) by default or left when specified. Supply one exact note per musical key. Omit both x,y for a nearby clear footprint; otherwise x,y is the first note. Boarding, the whole route and landing must fit the inspected bounds. Preserve requested length and site. Use the general editor for other geometry, existing-item edits or additional configuration.',
         {
           x: { type: 'integer' },
           y: { type: 'integer' },
           belt: { type: 'string', enum: [...new Set(pairs.map(p => p.belt.emoji))] },
           surface: { type: 'string', enum: [...new Set(pairs.map(p => p.surface.emoji))] },
-          length: { type: 'integer', minimum: 1, maximum: 21 },
-          notes: { type: 'array', items: { type: 'string' }, minItems: 1, maxItems: 21 },
+          shape: { type: 'string', enum: ['straight', 'folded'] },
+          span: { type: 'integer', minimum: 2, maximum: 19 },
+          turn: { type: 'string', enum: ['left', 'right'] },
+          length: { type: 'integer', minimum: 1, maximum: 127 },
+          notes: { type: 'array', items: { type: 'string' }, minItems: 1, maxItems: 127 },
           ...followUp,
         },
         ['belt', 'surface', 'length'],
@@ -501,6 +504,76 @@ export function requestedPathOverlays(view, subjects) {
   }
   return result;
 }
+
+// A literal single-track score can be checked against physical belt traversal.
+// This validates a proposed build; it never invents a score or authorizes editing.
+function validateConveyorScore(operations, request) {
+  if (
+    operations.some(op => !['place', 'combine', 'connect'].includes(op.op)) ||
+    !/\b(?:build|place|put|create|make|lay|arrange)\b/iu.test(request) ||
+    !/\b(?:belts?|conveyors?|rideable)\b/iu.test(request) ||
+    !/\b(?:then|in (?:that|this) order|followed by|sequence)\b/iu.test(request) ||
+    /['‘’]|\b(?:rests?|silence|wait|pause|tracks|voices|loops?|repeat|twice|instead|otherwise|except|when|provided|assuming)\b/iu.test(
+      request,
+    )
+  )
+    return;
+  const sequences = [
+    ...request.matchAll(
+      /\b[A-G]#?[3-5](?:(?:\s*,\s*(?:(?:and|then)\s+)?|\s+(?:then|and|followed by)\s+)[A-G]#?[3-5]){1,31}\b/giu,
+    ),
+  ];
+  if (sequences.length !== 1) return;
+  const notes = sequences[0][0].toUpperCase().match(/[A-G]#?[3-5]/gu);
+  if ([...request.matchAll(/\b[A-G]#?[3-5]\b/giu)].length !== notes.length) return;
+  const placed = operations.filter(op => op.op === 'place').flatMap(op => op.items ?? []);
+  const cells = new Map();
+  for (const item of placed) {
+    const combined = operations.find(
+      op => op.op === 'combine' && op.id === [item.x, item.y, item.emoji].join(','),
+    );
+    const belt = item.conveyorEmoji ?? (directions.has(item.emoji) ? item.emoji : combined?.emoji);
+    if (!directions.has(belt)) continue;
+    const piano = item.emoji === '🎹' ? item : combined?.emoji === '🎹' ? combined : undefined;
+    if (!piano && !directions.has(item.emoji)) return;
+    cells.set(item.x + ',' + item.y, {
+      ...item,
+      belt,
+      note: piano ? (piano.values?.pitch ?? 'C') + (piano.values?.range ?? '4') : undefined,
+    });
+  }
+  // An existing route's retuning or a staged build needs the general editor's
+  // full scene interpretation, rather than a partial new-placement projection.
+  if (
+    !placed.some(item => item.emoji === '🎹') &&
+    !operations.some(op => op.op === 'combine' && op.emoji === '🎹')
+  )
+    return;
+  const nextKey = cell => {
+    const [dx, dy] = directions.get(cell.belt);
+    return [cell.x + dx, cell.y + dy].join(',');
+  };
+  const destinations = new Set([...cells.values()].map(nextKey));
+  const starts = [...cells].filter(([key]) => !destinations.has(key));
+  const played = [],
+    seen = new Set();
+  let cell = starts.length === 1 ? starts[0][1] : undefined;
+  while (cell && !seen.has(cell)) {
+    seen.add(cell);
+    if (cell.note) played.push(cell.note);
+    cell = cells.get(nextKey(cell));
+  }
+  if (
+    seen.size !== cells.size ||
+    played.length !== notes.length ||
+    played.some((note, i) => note !== notes[i])
+  )
+    reject(
+      'The requested conveyor must play ' +
+        notes.join(' → ') +
+        ' in actual travel order. Follow each belt arrow from the entry, tune every key in that order, and connect the entire path before completing the build.',
+    );
+}
 // Check a literal directional overlay requested on a named surface before committing
 // any placement. A compound submission may attach the belt as a separate operation.
 export function validateRequestedBelts(operations, view, completeGroup = false) {
@@ -519,6 +592,7 @@ export function validateRequestedBelts(operations, view, completeGroup = false) 
     );
   if (!request || /["“”]|\b(?:if|unless|instead|without|never|don['’]t|do not)\b/i.test(request))
     return;
+  if (completeGroup) validateConveyorScore(operations, request);
   const arrows = {
     down: '⬇️',
     south: '⬇️',
@@ -814,11 +888,26 @@ export function compileSkill(name, args, view) {
     return sceneLayout(x + left, y + top, rows, view);
   }
   if (name === 'build_conveyor_route') {
-    const pair = combinations(view).find(
-      p => p.belt.emoji === args.belt && p.surface.emoji === args.surface,
-    );
-    if (!pair || !Number.isInteger(args.length) || args.length < 1 || args.length > 21)
-      reject('Choose an installed combination, integer start, and a length from 1 to 21.');
+    const pairs = combinations(view);
+    const pair = pairs.find(p => p.belt.emoji === args.belt && p.surface.emoji === args.surface);
+    const shape = args.shape ?? 'straight';
+    if (!['straight', 'folded'].includes(shape)) reject('Choose straight or folded route shape.');
+    if (shape === 'folded' && (!Number.isInteger(args.span) || args.span < 2 || args.span > 19))
+      reject('A folded route requires an explicit span from 2 to 19 cells per row.');
+    if (shape === 'straight' && (args.span !== undefined || args.turn !== undefined))
+      reject(
+        'Span and turn apply only to a folded route; straight routes retain their initial direction.',
+      );
+    if (args.turn !== undefined && !['left', 'right'].includes(args.turn))
+      reject('Choose left or right for the folded route turn.');
+    if (!pair) reject('Choose an installed surface and belt combination.');
+    // One placement batch plus one overlay record per cell must fit the
+    // authority's 128-record atomic operation quota.
+    const maximum = shape === 'folded' ? 127 : 21;
+    if (!Number.isInteger(args.length) || args.length < 1 || args.length > maximum)
+      reject(
+        `Choose a length from 1 to ${maximum} for ${shape}. Preserve requested length; choose folded up to 127 cells or the general editor with supported edit groups for larger requests.`,
+      );
     if (
       args.notes !== undefined &&
       (pair.surface.type !== 'scape.piano' ||
@@ -828,24 +917,88 @@ export function compileSkill(name, args, view) {
     )
       reject('Provide one supported piano pitch per key, in travel order.');
     const [dx, dy] = directions.get(args.belt);
+    const side = args.turn === 'left' ? [dy, -dx] : [-dy, dx];
+    const point = index => {
+      if (shape === 'straight') return [index * dx, index * dy];
+      const row = Math.floor(index / args.span),
+        column = index % args.span;
+      const along = row % 2 ? args.span - 1 - column : column;
+      return [along * dx + row * side[0], along * dy + row * side[1]];
+    };
+    // Include the next unoccupied point: the final note must still push onto a
+    // legal landing, including when the score ends precisely at a row corner.
+    const path = Array.from({ length: args.length + 1 }, (_, index) => point(index));
+    const routeBelts = path.slice(0, -1).map(([x, y], index) => {
+      const [nx, ny] = path[index + 1];
+      const belt = [...directions].find(
+        ([, delta]) => delta[0] === nx - x && delta[1] === ny - y,
+      )?.[0];
+      if (!pairs.some(p => p.belt.emoji === belt && p.surface.emoji === args.surface))
+        reject(
+          'Every folded segment needs its installed surface/belt combination; inspect the palette or use another supported geometry.',
+        );
+      return belt;
+    });
+    const offsets = [[-dx, -dy], ...path];
     const people = peopleInView(view);
     let startX = args.x,
       startY = args.y;
     if (startX === undefined && startY === undefined) {
       // Include the boarding and dismount cells in an automatically positioned route.
-      const offsets = Array.from({ length: args.length + 2 }, (_, i) => [
-        (i - 1) * dx,
-        (i - 1) * dy,
-      ]);
       const start = nearbyFootprint(offsets, view);
       startX = start.x;
       startY = start.y;
     }
     if (![startX, startY].every(Number.isSafeInteger))
       reject('Choose both coordinates for a clear start within the requested location.');
+    // Validate the complete motion footprint, including cells which this operation
+    // does not place. An explicit start is not permission to push beyond the world
+    // or into existing scenery. Never shorten or relocate the requested route here.
+    const footprint = offsets.map(([x, y], i) => ({
+      x: startX + x,
+      y: startY + y,
+      role: i === 0 ? 'boarding' : i === args.length + 1 ? 'landing' : 'route',
+    }));
+    for (const [label, bounds] of [
+      ['inspected', view.area],
+      ['world', view.bounds],
+    ]) {
+      if (!bounds && label === 'world') continue;
+      const outside = footprint.find(
+        p =>
+          !bounds ||
+          p.x < bounds.minX ||
+          p.x > bounds.maxX ||
+          p.y < bounds.minY ||
+          p.y > bounds.maxY,
+      );
+      if (outside)
+        reject(
+          `${args.length}-cell route: ${outside.role} ${outside.x},${outside.y} is outside ${label} bounds ` +
+            (bounds
+              ? `${bounds.minX},${bounds.minY}–${bounds.maxX},${bounds.maxY}. `
+              : '(uninspected). ') +
+            'Keep length/site requirements; inspect that area or use a compact turning layout.',
+        );
+    }
+    for (const point of footprint) {
+      const occupied = (view.items ?? []).some(p => p.x === point.x && p.y === point.y);
+      const reserved = (view.reservedCells ?? []).some(p => p.x === point.x && p.y === point.y);
+      const person = people.some(p => p.x === point.x && p.y === point.y);
+      if (occupied || reserved || person)
+        reject(
+          `The ${point.role} cell ${point.x},${point.y} ` +
+            (occupied
+              ? 'overlaps existing scenery. '
+              : reserved
+                ? 'is reserved. '
+                : 'is occupied by a participant. ') +
+            'Keep it clear; preserve the requested length and site. Use the general editor for a different route.',
+        );
+    }
     const items = Array.from({ length: args.length }, (_, i) => {
-      const x = startX + dx * i,
-        y = startY + dy * i;
+      const x = startX + path[i][0],
+        y = startY + path[i][1];
       sceneLayout(x, y, [args.surface], view);
       if (people.some(p => p.x === x && p.y === y))
         reject('Leave the occupied participant cells clear.');
@@ -854,7 +1007,7 @@ export function compileSkill(name, args, view) {
         x,
         y,
         emoji: args.surface,
-        conveyorEmoji: args.belt,
+        conveyorEmoji: routeBelts[i],
         ...(note ? { values: { pitch: note.slice(0, -1), range: note.at(-1) } } : {}),
       };
     });
@@ -997,46 +1150,78 @@ export function selectHandbookAnswer(sentences, selection) {
   if (text.length <= 300) return text;
 }
 
-// A straight observed keyboard can be traversed by object identity even when
-// several keys share a pitch. A belt ride additionally needs one clear landing.
-export function observedPianoPath({ scene, self, limits, roster, players }, ride = false) {
-  const keys = orderedSurfacePath(
-    (scene?.objects ?? []).filter(o => o.emoji === '🎹' && (o.floor ?? 0) === (scene?.floor ?? 0)),
-    ride,
+// Directed topology, rather than row order, determines an automatic performance.
+function observedConveyorPath(scene) {
+  const objects = (scene?.objects ?? []).filter(o => (o.floor ?? 0) === (scene?.floor ?? 0));
+  const keys = objects.filter(
+    o => o.emoji === '🎹' && directions.has(o.conveyorEmoji) && !o.isEntry,
   );
-  if (!keys) return;
-  let exit;
+  if (
+    !keys.length ||
+    keys.length > 256 ||
+    keys.some(o => !o.id || !Number.isSafeInteger(o.x) || !Number.isSafeInteger(o.y))
+  )
+    return;
+  const cell = o => `${o.x},${o.y}`;
+  const byCell = new Map(keys.map(o => [cell(o), o]));
+  if (byCell.size !== keys.length || new Set(keys.map(o => o.id)).size !== keys.length) return;
+  const incoming = new Map();
+  for (const object of objects) {
+    if (object.isEntry) continue;
+    const d = directions.get(object.conveyorEmoji ?? object.emoji);
+    if (d) {
+      const key = `${object.x + d[0]},${object.y + d[1]}`;
+      incoming.set(key, (incoming.get(key) ?? 0) + 1);
+    }
+  }
+  if (keys.some(o => (incoming.get(cell(o)) ?? 0) > 1)) return;
+  const starts = keys.filter(o => !incoming.has(cell(o)));
+  if (starts.length !== 1) return;
+  const path = [],
+    seen = new Set();
+  let current = starts[0],
+    exit;
+  while (current) {
+    if (seen.has(current)) return;
+    seen.add(current);
+    path.push(current);
+    const d = directions.get(current.conveyorEmoji);
+    exit = { x: current.x + d[0], y: current.y + d[1] };
+    current = byCell.get(cell(exit));
+  }
+  if (path.length !== keys.length) return;
+  const grid = sceneGrid(scene);
+  if (
+    [...path, exit].some(
+      o => !grid.contains(o.x, o.y) || (scene.blocked ?? []).includes(grid.index(o.x, o.y)),
+    )
+  )
+    return;
+  if (objects.some(o => o.x === exit.x && o.y === exit.y)) return;
+  return { keys: path, exit, complete: path.every(o => o.conveyorComponentComplete === true) };
+}
+
+// Manual keyboards retain their straight-path semantics. A ride may fold, but
+// must have a complete current directed component and a clear landing.
+export function observedPianoPath({ scene, self, limits, roster, players }, ride = false) {
+  const route = ride ? observedConveyorPath(scene) : undefined;
+  const keys = ride
+    ? route?.keys
+    : orderedSurfacePath(
+        (scene?.objects ?? []).filter(
+          o => o.emoji === '🎹' && (o.floor ?? 0) === (scene?.floor ?? 0),
+        ),
+      );
+  if (!keys || (ride && !route.complete)) return;
+  const exit = route?.exit;
   if (ride) {
-    const belt = keys[0].conveyorEmoji;
-    const d = directions.get(belt);
-    if (!d || !keys.every(k => k.conveyorEmoji === belt)) return;
-    if (keys[1].x - keys[0].x === -d[0] && keys[1].y - keys[0].y === -d[1]) keys.reverse();
-    if (!keys.every((k, i) => k.x === keys[0].x + i * d[0] && k.y === keys[0].y + i * d[1])) return;
-    exit = { x: keys.at(-1).x + d[0], y: keys.at(-1).y + d[1] };
-    const grid = sceneGrid(scene);
-    if (
-      !grid.contains(exit.x, exit.y) ||
-      (scene.blocked ?? []).includes(grid.index(exit.x, exit.y))
-    )
-      return;
     const people = (roster ?? players ?? []).filter(i => (i.floor ?? 0) === (scene.floor ?? 0));
-    if (people.some(p => keys.some(k => k.x === p.x && k.y === p.y))) return;
-    const onFloor = [...(scene.objects ?? []), ...people].filter(
-      i => (i.floor ?? 0) === (scene.floor ?? 0),
-    );
-    const origin = keys[0];
-    if (onFloor.some(i => i.x === exit.x && i.y === exit.y)) return;
-    if (
-      onFloor.some(i => {
-        const incoming = directions.get(i.conveyorEmoji ?? i.emoji);
-        return incoming && i.x + incoming[0] === origin.x && i.y + incoming[1] === origin.y;
-      })
-    )
-      return;
+    if (people.some(p => [...keys, exit].some(k => k.x === p.x && k.y === p.y))) return;
   }
   const endpoints = [keys[0], keys.at(-1)];
   // An unseen continuation must not be treated as the end of the route.
   if (
+    !ride &&
     self &&
     Number.isInteger(limits?.radius) &&
     endpoints.some(k => Math.abs(k.x - self.x) + Math.abs(k.y - self.y) >= limits.radius)
@@ -1143,21 +1328,8 @@ export function musicalEntrance(scene, message) {
       message?.trim(),
     );
   if (!match) return;
-  const tiles = (scene?.objects ?? []).filter(
-    t => !t.isEntry && (t.floor ?? 0) === (scene.floor ?? 0),
-  );
-  const incoming = new Set();
-  for (const tile of tiles) {
-    const d = directions.get(tile.conveyorEmoji ?? tile.emoji);
-    if (d) incoming.add([tile.x + d[0], tile.y + d[1]].join(','));
-  }
-  const starts = tiles.filter(
-    t =>
-      t.id &&
-      t.emoji === '🎹' &&
-      directions.has(t.conveyorEmoji) &&
-      !incoming.has([t.x, t.y].join(',')) &&
-      (!match[1] || (t.pianoNote ?? 'C4') === match[1].toUpperCase()),
-  );
-  if (starts.length === 1) return starts[0].id;
+  const route = observedConveyorPath(scene);
+  if (!route?.complete) return;
+  const first = route.keys[0];
+  if (!match[1] || (first.pianoNote ?? 'C4') === match[1].toUpperCase()) return first.id;
 }

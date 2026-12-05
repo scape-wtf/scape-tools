@@ -133,3 +133,50 @@ test('an exact design size counts the occupied landmarks, while a permitted area
     validateDesignExtent('Fit it inside an area 5 wide and 4 tall.', cells),
   );
 });
+
+for (const failure of ['empty', 'http', 'aborted'])
+  test(`failed replacement image search retires old selection without usable evidence: ${failure}`, async () => {
+    const image = await sharp({
+      create: { width: 1, height: 1, channels: 4, background: '#ff0000' },
+    })
+      .png()
+      .toBuffer();
+    const controller = new AbortController();
+    let searches = 0;
+    const refs = worldReferences({
+      braveKey: 'fixture',
+      signal: controller.signal,
+      fetchImpl: async url => {
+        if (new URL(url).hostname !== 'api.search.brave.com') return new Response(image);
+        if (++searches === 1)
+          return Response.json({
+            results: [
+              {
+                title: 'Initial',
+                url: 'https://example.org/a',
+                thumbnail: { src: 'https://imgs.search.brave.com/a' },
+              },
+            ],
+          });
+        if (failure === 'aborted') {
+          controller.abort(new Error('stop-fixture'));
+          throw controller.signal.reason;
+        }
+        return failure === 'empty'
+          ? Response.json({ results: [] })
+          : new Response('', { status: 503 });
+      },
+    });
+    await refs.search('initial');
+    await refs.inspect(1, 1);
+    assert.ok(refs.evidence.selected);
+    await assert.rejects(
+      refs.search('replacement'),
+      failure === 'aborted' ? /stop-fixture/ : /search failed|No usable/,
+    );
+    assert.equal(refs.evidence, undefined, 'an attempted lookup is not usable reference evidence');
+    assert.throws(
+      () => refs.placements(0, 0, { area: { minX: 0, minY: 0, maxX: 2, maxY: 2 }, items: [] }),
+      /Inspect/,
+    );
+  });

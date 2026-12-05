@@ -1,6 +1,6 @@
 {
   "name": "@scape-wtf/agent-mcp",
-  "version": "0.1.6",
+  "version": "0.1.7",
   "publishConfig": {
     "access": "public",
     "registry": "https://registry.npmjs.org/"
@@ -33,6 +33,7 @@
       "import": "./contracts.mjs"
     },
     "./providers": "./providers.mjs",
+    "./model-usage": "./model-usage.mjs",
     "./behavior": {
       "types": "./world-behavior.d.mts",
       "import": "./world-behavior.mjs"
@@ -79,6 +80,11 @@
     "recovery.mjs",
     "runner-config.mjs",
     "model-policy.mjs",
+    "model-roles.mjs",
+    "model-usage.mjs",
+    "native-task-bindings.mjs",
+    "native-reference-context.mjs",
+    "native-task-review.mjs",
     "policy-loader.mjs",
     "providers.mjs",
     "provider-http.mjs",
@@ -87,6 +93,8 @@
     "reply-trace.mjs",
     "world-behavior.mjs",
     "world-work.mjs",
+    "world-work-review.mjs",
+    "world-work-bindings.mjs",
     "project-reference.mjs",
     "scene-structures.mjs",
     "design-review.mjs",
@@ -114,6 +122,7 @@
     "tasks.mjs",
     "task-plans.mjs",
     "notes.mjs",
+    "remote-notes.mjs",
     "notes.d.mts",
     "process-lock.mjs",
     "process-lock.d.mts"
@@ -125,9 +134,11 @@
     "@modelcontextprotocol/client": "2.3.0",
     "@modelcontextprotocol/server": "2.3.0",
     "sharp": "0.35.5",
-    "zod": "4.3.6"
+    "zod": "4.6.6"
   },
   "devDependencies": {
+    "better-sqlite3": "^12.10.0",
+    "tsx": "^4.23.12",
     "typescript": "^5.3.0"
   },
   "scripts": {

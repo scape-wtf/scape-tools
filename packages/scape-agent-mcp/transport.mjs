@@ -80,18 +80,23 @@ export class ScapeAgent {
   pairingStatus() {
     return this.#call('link/poll');
   }
-  async enter() {
-    const observation = await this.#call('enter');
+  async enter(requestContext) {
+    const observation = await this.#call('enter', requestContext ? { requestContext: 1 } : {});
     this.#session = observation.sessionId;
     return observation;
   }
   observe() {
     return this.#call('observe', { sessionId: this.#session });
   }
-  speak(text, id = crypto.randomUUID()) {
-    return this.#call('speak', { sessionId: this.#session, id, text });
+  speak(text, id = crypto.randomUUID(), requestContext) {
+    return this.#call('speak', {
+      sessionId: this.#session,
+      id,
+      text,
+      ...(requestContext ? { requestContext } : {}),
+    });
   }
-  moveTo(x, y, floor = 0, id = crypto.randomUUID(), avoidObjects = false) {
+  moveTo(x, y, floor = 0, id = crypto.randomUUID(), avoidObjects = false, requestContext) {
     return this.#call('move-to', {
       sessionId: this.#session,
       id,
@@ -99,10 +104,16 @@ export class ScapeAgent {
       y,
       floor,
       ...(avoidObjects ? { avoidObjects: true } : {}),
+      ...(requestContext ? { requestContext } : {}),
     });
   }
-  action(action, body = {}, id = crypto.randomUUID()) {
-    return this.#call(action, { ...body, sessionId: this.#session, id });
+  action(action, body = {}, id = crypto.randomUUID(), requestContext) {
+    return this.#call(action, {
+      ...body,
+      sessionId: this.#session,
+      id,
+      ...(requestContext ? { requestContext } : {}),
+    });
   }
   avatar(body) {
     return this.#call('avatar', body);

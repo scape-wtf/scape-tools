@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { createDecisionClient } from './decision.mjs';
 import { createModelPolicy } from './model-policy.mjs';
 import { parseAgentConfig } from './runner-config.mjs';
 import {
@@ -8,6 +9,9 @@ import {
   actionEvidence,
   activityEvidence,
   compactReviewState,
+  reviewQuestions,
+  executionReviewQuestions,
+  missingTargetReviewQuestions,
 } from './reply-review.mjs';
 
 test('FR-181: large build reply checks retain evidence once without duplicated scene inventories', () => {
@@ -138,7 +142,7 @@ test('BUG-177: unsupported activity is rewritten from fresh evidence without the
     { events: [{ type: 'speech', player: { id: 'visitor', text: 'and now?' } }] },
     {
       signal: new AbortController().signal,
-      observation: { players: [{ id: 'visitor' }], interacting: false },
+      observation: { players: [{ id: 'visitor', text: 'and now?' }], interacting: false },
       tools: {
         async call(name, args) {
           assert.equal(name, 'scape_speak');
@@ -225,6 +229,7 @@ test('BUG-177: a direct reply that omits speech gets one reviewed speech-only re
       );
     },
   });
+  f.context.observation.players[0].text = 'What are you doing?';
   await f.policy.onTurn(
     { events: [{ type: 'speech', player: { id: 'a', text: 'What are you doing?' } }] },
     f.context,
@@ -509,6 +514,41 @@ test('private draft reviewers cannot execute world tools', async () => {
     ),
   );
 });
+
+test('BUG-580: the OpenRouter private reply reviewer requires its typed verdict instead of prose', async () => {
+  const draft = 'The die shows a shared result from one to six when rolled.';
+  const f = fixture(
+    ({ body, reply }) => {
+      assert.equal(body.parallel_tool_calls, false);
+      // Ling returned private plain text under auto tool choice in the native
+      // negative harness. That is not a typed assessment and cannot publish.
+      return body.tool_choice === 'required'
+        ? reply('agent_review_reply', { grounded: true, relevant: true })
+        : Response.json({
+            choices: [
+              {
+                finish_reason: 'stop',
+                message: { role: 'assistant', content: 'Grounded and relevant.' },
+              },
+            ],
+          });
+    },
+    {
+      draft,
+      config: parseAgentConfig({
+        name: 'Chucky',
+        provider: { type: 'openrouter', model: 'inclusionai/ling-3.0-flash' },
+        limits: { maxToolRounds: 3, minTurnIntervalMs: 500 },
+      }),
+    },
+  );
+  await f.policy.onTurn({ events: [] }, f.context);
+  assert.deepEqual(
+    f.calls.map(call => call.args.text),
+    [draft],
+  );
+  assert.equal(f.checks, 1);
+});
 test('cancellation during a private draft check prevents publication', async () => {
   const f = fixture(({ reply, abort }) => {
     abort.abort();
@@ -516,6 +556,65 @@ test('cancellation during a private draft check prevents publication', async () 
   });
   await assert.rejects(f.policy.onTurn({ events: [] }, f.context), { name: 'AbortError' });
   assert.equal(f.calls.length, 0);
+});
+
+test('BUG-656: oversized decision reviews still require a valid independent verdict and honor cancellation', async () => {
+  for (const mode of ['accept', 'reject', 'malformed', 'unavailable', 'cancel']) {
+    let decisionCalls = 0;
+    const decision = await createDecisionClient({
+      config: { type: 'openrouter' },
+      apiKey: 'fixture',
+      fetchImpl: async () => {
+        decisionCalls++;
+        throw new Error('Oversized review must not reach JEV');
+      },
+    });
+    const draft = 'Hello there.';
+    const f = fixture(
+      ({ reply, abort }) => {
+        if (mode === 'cancel') abort.abort();
+        if (mode === 'unavailable') return new Response('PRIVATE_FAILURE', { status: 503 });
+        return reply('agent_review_reply', {
+          grounded: mode === 'malformed' ? 'true' : mode !== 'reject',
+          relevant: true,
+        });
+      },
+      { decision, draft },
+    );
+    // Legal bounded sign text produces a large observation without dropping
+    // evidence. The conversation provider can review this complete snapshot.
+    f.context.observation.scene = {
+      floor: 0,
+      blocked: [],
+      objects: Array.from({ length: 256 }, (_, i) => ({
+        id: String(i),
+        x: i % 64,
+        y: Math.floor(i / 64),
+        emoji: '🪧',
+        message: 's'.repeat(280),
+        text: 's'.repeat(280),
+      })),
+    };
+    try {
+      const run = f.policy.onTurn({ events: [] }, f.context);
+      if (mode === 'cancel') {
+        await assert.rejects(run, { name: 'AbortError' });
+        assert.equal(f.calls.length, 0);
+      } else {
+        await run;
+        assert.ok(f.checks > 0, 'The independent reviewer must run');
+        assert.equal(f.calls.length, 1);
+        if (mode === 'accept') assert.equal(f.calls[0].args.text, draft);
+        else {
+          assert.notEqual(f.calls[0].args.text, draft);
+          assert.match(f.calls[0].args.text, /trouble replying/i);
+        }
+      }
+      assert.equal(decisionCalls, 0);
+    } finally {
+      await decision.close();
+    }
+  }
 });
 
 test('supported drafts publish once after assessment and malformed checks fail closed', async () => {
@@ -726,7 +825,13 @@ test('BUG-175: review target follows fresh focused speech and distinguishes proa
       observation,
       'Bot',
     ),
-    { agentName: 'Bot', kind: 'reply', speaker: 'a', message: 'whatsup' },
+    {
+      agentName: 'Bot',
+      conversationEvidence: { scope: 'retained_excerpt', complete: false },
+      kind: 'reply',
+      speaker: 'a',
+      message: 'whatsup',
+    },
   );
   assert.equal(
     replyTarget([{ type: 'social', greeting: 'a' }], observation, 'Bot').kind,
@@ -1301,7 +1406,7 @@ test('without JEV the conversation provider routes an owner request using only s
       },
       {
         signal: new AbortController().signal,
-        observation: { self: { x: 1, y: 1 }, players: [player] },
+        observation: { worldEditor: true, self: { x: 1, y: 1 }, players: [player] },
         tools: {
           call: async (tool, args) => {
             calls.push([tool, args]);
@@ -1384,6 +1489,7 @@ test('the conversation provider sees the immediate exchange when drafting a foll
   );
   assert.deepEqual(JSON.parse(firstRequest.messages.at(-1).content), {
     kind: 'current_speaker_dialogue',
+    conversationEvidence: { scope: 'retained_excerpt', complete: false },
     recentDialogue: [{ role: 'player', text: 'My sketchbook got wet.' }],
     message: player.text,
   });
@@ -1424,4 +1530,110 @@ test('a game lookup alone never completes a player question silently', async () 
     },
   );
   assert.deepEqual(calls, ['scape_guide', 'scape_speak']);
+});
+
+test('BUG-639: own-name interpretation reaches conversation, review and repair without rewriting the request', async () => {
+  for (const [name, message, addressed] of [
+    ['Chucky', 'Build some shit chucky', true],
+    ['Nova', 'Build something, Nova', true],
+    ['Chucky', 'Build a statue of Chucky', false],
+  ]) {
+    const config = cfg();
+    config.name = name;
+    const player = { id: 'visitor', text: message };
+    const requests = [],
+      reviews = [],
+      spoken = [];
+    const bad = 'Do you want a Chucky-themed horror playroom?';
+    const good = 'The world owner can ask me to build here.';
+    const policy = createModelPolicy({
+      config,
+      toolDefinitions: [{ name: 'scape_speak', inputSchema: { type: 'object' } }],
+      decision: {
+        available: true,
+        async evaluate({ state, questions }) {
+          reviews.push({ state: structuredClone(state), questions });
+          // Simulate a judge using the supplied distinction; this is a wiring
+          // regression, not evidence that a live model always judges correctly.
+          const wrong = state.requestInterpretation?.addressedToThisAgent && state.draft === bad;
+          return {
+            grounding: { choice: wrong ? 'unsupported' : 'supported' },
+            relevance: { choice: wrong ? 'irrelevant' : 'relevant' },
+          };
+        },
+      },
+      fetchImpl: async (_, options) => {
+        requests.push(JSON.parse(options.body));
+        return reply('scape_speak', { text: requests.length === 1 ? bad : good });
+      },
+    });
+    await policy.onTurn(
+      {
+        events: [
+          { type: 'speech', player },
+          { type: 'social', conversationOnly: true, actionScope: 'conversation' },
+        ],
+      },
+      {
+        signal: new AbortController().signal,
+        observation: {
+          self: { id: 'agent', x: 1, y: 1 },
+          players: [player],
+          scene: { objects: [] },
+        },
+        tools: {
+          call: async (_, args) => {
+            spoken.push(args.text);
+            return { ok: true };
+          },
+        },
+      },
+    );
+    assert.deepEqual(spoken, [addressed ? good : bad]);
+    for (const request of requests) {
+      const world = JSON.parse(request.messages.find(m => m.role === 'user').content);
+      assert.equal(world.requestInterpretation.agentName, name);
+      assert.equal(world.requestInterpretation.originalText, message);
+      assert.equal(world.requestInterpretation.addressedToThisAgent, addressed);
+    }
+    for (const { state, questions } of reviews) {
+      assert.equal(state.target.message, message);
+      assert.equal(state.requestInterpretation.agentName, name);
+      assert.equal(state.requestInterpretation.addressedToThisAgent, addressed);
+      assert.match(questions.relevance.instructions, /requestInterpretation/);
+    }
+  }
+});
+
+test('BUG-639: every reply-review rubric reaches the real bounded decision-client transport', async () => {
+  for (const [name, questions] of Object.entries({
+    ordinary: reviewQuestions,
+    execution: executionReviewQuestions,
+    missingTarget: missingTargetReviewQuestions,
+  })) {
+    let requests = 0;
+    const answers = Object.fromEntries(
+      Object.entries(questions).map(([key, q]) => [
+        key,
+        { type: 'choice', choice: Object.keys(q.criteria)[0] },
+      ]),
+    );
+    const client = await createDecisionClient({
+      config: { type: 'openrouter', maxRequests: 1 },
+      apiKey: 'synthetic-test-key',
+      fetchImpl: async () => {
+        requests++;
+        return Response.json({ answers });
+      },
+    });
+    try {
+      const actual = await client.evaluate({ state: { draft: 'Hello.' }, questions });
+      assert.equal(requests, 1, `${name}: rubric must pass the actual provider schema boundary`);
+      assert.deepEqual(actual, answers);
+      for (const question of Object.values(questions))
+        assert.ok(question.instructions.length <= 4000);
+    } finally {
+      await client.close();
+    }
+  }
 });

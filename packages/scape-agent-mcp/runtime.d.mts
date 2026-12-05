@@ -1,16 +1,29 @@
 import type { AgentObservation, AgentMovement, AgentPursuit } from './contracts.mjs';
 
+/** Runner-owned transport metadata, separate from model-selectable arguments. */
+export interface AgentRequestContext {
+  version: 1;
+  notesGeneration?: number;
+  source?: {
+    player: string;
+    speechVisit?: string;
+    speechOccurrence?: string;
+    directedMessage?: string;
+  };
+  ownerControl?: true;
+}
+
 export interface AgentTools {
   call(
     name: string,
     args?: Record<string, unknown>,
-    options?: { signal?: AbortSignal },
+    options?: { signal?: AbortSignal; requestContext?: AgentRequestContext },
   ): Promise<Record<string, unknown>>;
 }
 /** A connected MCP client. Model/provider configuration stays with its owner. */
 export function mcpTools(client: {
   callTool(
-    request: { name: string; arguments: Record<string, unknown> },
+    request: { name: string; arguments: Record<string, unknown>; _meta?: Record<string, unknown> },
     schema?: undefined,
     options?: { signal?: AbortSignal },
   ): Promise<{
@@ -70,8 +83,8 @@ export interface AgentContext {
     close(): Promise<void>;
   };
   clearActivities(): Promise<void>;
-  /** Show a transient processing label, with speech dots on legacy gateways. */
-  setThinking(thinking: boolean): Promise<void>;
+  /** Show processing; optional runner-owned request identity preserves the accepted conversation through movement. */
+  setThinking(thinking: boolean, requestContext?: AgentRequestContext): Promise<void>;
 }
 export interface AgentPolicy {
   /** Synchronous perception update, including during an outstanding model turn. */

@@ -6,6 +6,7 @@ export interface DecisionConfig {
   accountId?: string;
   adapter?: string;
   timeoutMs?: number;
+  /** Zero keeps decisions enabled for a continuous run; the default is 500. */
   maxRequests?: number;
   minIntervalMs?: number;
 }
@@ -37,6 +38,8 @@ export type DecisionAdapterFactory = (options: {
   apiKey?: string;
 }) => DecisionAdapter | Promise<DecisionAdapter>;
 export interface DecisionClient {
+  /** Includes discussion/single-action/sequence intent in shared native routing. */
+  readonly semanticScope?: boolean;
   /** False during cooldown, an unsettled timed-out call, suspension, or after close. */
   readonly available: boolean;
   /** Serial calls only. Null means fallback; fresh evaluations resume after transient cooldown.

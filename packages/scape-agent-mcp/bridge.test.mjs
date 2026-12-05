@@ -1,16 +1,63 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { AgentBridge } from './bridge.mjs';
+import { connectionFailure } from './recovery.mjs';
 const flush = async () => {
   for (let i = 0; i < 25; i++) await Promise.resolve();
 };
 const snapshot = (revision = 1) => ({
   protocol: 1,
+  room: 'garden',
   sessionId: 'session-one',
   revision,
   status: 'connected',
   self: { x: 2, y: 3, floor: 0 },
   players: [],
+});
+test('accepted travel retires queued old-world actions without leaving the replacement presence', async t => {
+  const f = fixture();
+  t.after(() => f.bridge.close());
+  await f.bridge.enter();
+  let release;
+  f.client.action = async (action, args, id, metadata) => {
+    assert.equal(action, 'travel');
+    assert.deepEqual(args, {
+      operationId: 'travel-operation-id',
+      sourceSession: 'session-one',
+      from: 'garden',
+      to: 'beach',
+    });
+    assert.equal(metadata.source.player, 'owner');
+    await new Promise(resolve => (release = resolve));
+    return { accepted: true, requiresReassignment: false };
+  };
+  const travel = f.bridge.travel('beach', 'travel-operation-id', undefined, {
+    version: 1,
+    source: { player: 'owner' },
+  });
+  await flush();
+  const late = assert.rejects(f.bridge.speak('Old plan', 'late'), { code: 'world_changed' });
+  release();
+  assert.equal((await travel).accepted, true);
+  await late;
+  await f.bridge.leave();
+  assert.equal(f.calls.filter(call => call[0] === 'leave').length, 0);
+  assert.equal(f.calls.filter(call => call[0] === 'speak').length, 0);
+  assert.equal((await f.bridge.enter()).entered, true);
+});
+
+test('rejected travel keeps the source session active', async t => {
+  const f = fixture();
+  t.after(() => f.bridge.close());
+  await f.bridge.enter();
+  f.client.action = async () => {
+    throw Object.assign(new Error('Denied'), { code: 'travel_owner_only', status: 403 });
+  };
+  await assert.rejects(f.bridge.travel('beach', 'travel-operation-id'), {
+    code: 'travel_owner_only',
+  });
+  await f.bridge.speak('Still here', 'reply');
+  assert.equal(f.calls.filter(call => call[0] === 'speak').length, 1);
 });
 function fixture(options) {
   const calls = [];
@@ -54,7 +101,7 @@ function fixture(options) {
     client,
     calls,
     publish: value => publish(value),
-    fail: () => fail(new Error('Offline')),
+    fail: (error = new Error('Offline')) => fail(error),
     approve: value => {
       approved = value;
     },
@@ -233,3 +280,82 @@ test('BUG-574: approved avatar dispatch remains once-only when cancellation foll
   finish({ ok: true });
   assert.deepEqual(await changing, { ok: true });
 });
+
+for (const failure of [
+  { code: 'connection_lost', reason: 'connection_reset', retry: true },
+  { code: 'session_ended', status: 409, retry: true },
+  { code: 'access_revoked', status: 403, retry: false },
+  { code: 'stale_session', status: 409, retry: false },
+]) {
+  test(`BUG-636: queued work preserves ${failure.code} after watcher detachment`, async t => {
+    const f = fixture();
+    t.after(() => f.bridge.close());
+    await f.bridge.enter();
+    let release;
+    f.client.moveTo = () =>
+      new Promise(resolve => {
+        release = resolve;
+      });
+    const moving = f.bridge.moveTo(3, 3, 0, 'already-dispatched');
+    await flush();
+    const queued = f.bridge.speak('Never dispatch this stale speech', 'queued-speech');
+    const rejected = assert.rejects(queued, error => {
+      assert.equal(error.code, failure.code);
+      assert.equal(error.status, failure.status);
+      assert.equal(error.reason, failure.reason);
+      assert.equal(connectionFailure(error), failure.retry);
+      assert.doesNotMatch(error.message, /PRIVATE_NETWORK/);
+      return true;
+    });
+    f.fail(Object.assign(new Error('PRIVATE_NETWORK'), failure));
+    release({ ok: true });
+    await moving;
+    await rejected;
+    assert.equal(
+      f.calls.some(call => call[0] === 'speak'),
+      false,
+    );
+  });
+}
+
+for (const cancellation of ['abort', 'close', 'leave']) {
+  test(`BUG-636: explicit ${cancellation} wins over a detached connection failure`, async t => {
+    const f = fixture();
+    t.after(() => f.bridge.close());
+    await f.bridge.enter();
+    let release;
+    f.client.moveTo = () =>
+      new Promise(resolve => {
+        release = resolve;
+      });
+    const moving = f.bridge.moveTo(3, 3, 0, 'already-dispatched');
+    await flush();
+    const controller = new AbortController();
+    const queued = f.bridge.speak(
+      'Do not reconnect for this cancellation',
+      'queued-speech',
+      controller.signal,
+    );
+    const rejected = assert.rejects(queued, error => {
+      assert.equal(connectionFailure(error), false);
+      assert.equal(error.code, undefined);
+      assert.match(error.message, /cancelled/);
+      return true;
+    });
+    f.fail(Object.assign(new Error('Offline'), { code: 'connection_lost' }));
+    const stopped =
+      cancellation === 'abort'
+        ? controller.abort()
+        : cancellation === 'close'
+          ? f.bridge.close()
+          : f.bridge.leave();
+    release({ ok: true });
+    await moving;
+    await rejected;
+    await stopped;
+    assert.equal(
+      f.calls.some(call => call[0] === 'speak'),
+      false,
+    );
+  });
+}

@@ -26,7 +26,19 @@ export const taskStepSchema = {
   properties: {
     action: {
       type: 'string',
-      enum: ['visit', 'use', 'approach', 'express', 'place', 'build', 'maze', 'wait', 'melody'],
+      enum: [
+        'visit',
+        'use',
+        'approach',
+        'follow',
+        'stop',
+        'express',
+        'place',
+        'build',
+        'maze',
+        'wait',
+        'melody',
+      ],
     },
     notes: {
       type: 'array',
@@ -60,7 +72,7 @@ export const taskStepSchema = {
       type: 'string',
       maxLength: 120,
       description:
-        'visit stops beside an object. use enters a movement tile (piano, conveyor, pad, portal) or operates an offered control. To ride a route, use its starting tile once. A wait beside a belt does not board it. approach takes a player ID; express takes an expression.',
+        'visit stops beside an object. use enters a movement tile (piano, conveyor, pad, portal) or operates an offered control. To ride a route, use its starting tile once. A wait beside a belt does not board it. approach and follow take a player ID. follow completes its step when holding nearby and keeps following afterward. stop takes no target and stops movement before the next step. express takes an expression.',
     },
     choice: {
       type: 'string',
@@ -430,6 +442,8 @@ export function compileTask(steps, state, catalog) {
           !integer(step.milliseconds, 100, 60000)
         )
           throw invalidPlan();
+      } else if (step.action === 'stop') {
+        if (!only(step, ['action'])) throw invalidPlan();
       } else {
         const gizmo = step.action === 'use' && step.choice !== undefined;
         if (
@@ -445,7 +459,9 @@ export function compileTask(steps, state, catalog) {
             step,
             gizmo
               ? ['action', 'target', 'choice', 'values', 'confirmed']
-              : ['action', 'target', 'repeat'],
+              : step.action === 'follow'
+                ? ['action', 'target']
+                : ['action', 'target', 'repeat'],
           ) ||
           typeof step.target !== 'string' ||
           step.target.length > 120
@@ -453,7 +469,7 @@ export function compileTask(steps, state, catalog) {
           throw invalidPlan();
         const valid = ['visit', 'use'].includes(step.action)
           ? state.scene?.objects.some(o => o.id === step.target)
-          : step.action === 'approach'
+          : ['approach', 'follow'].includes(step.action)
             ? (state.roster ?? state.players).some(p => p.id === step.target)
             : step.action === 'express' && state.appearance?.expressions?.includes(step.target);
         if (!valid) throw invalidPlan();

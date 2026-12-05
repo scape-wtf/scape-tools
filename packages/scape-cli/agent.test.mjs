@@ -43,6 +43,8 @@ test('registry installation creates an agent project with current public depende
   );
   assert.equal(result.status, 0, result.stderr);
   const manifest = JSON.parse(await readFile(path.join(project, 'package.json'), 'utf8'));
+  const config = JSON.parse(await readFile(path.join(project, 'scape.agent.json'), 'utf8'));
+  assert.equal(config.limits.minTurnIntervalMs, 1000);
   assert.deepEqual(manifest.dependencies, {
     '@scape-wtf/cli': '0.1.7',
     '@scape-wtf/agent-mcp': '0.1.4',
@@ -55,7 +57,19 @@ test('agent init creates an installable private kit, configuration and secret-fr
   const temp = await mkdtemp(path.join(tmpdir(), 'scape-agent-init-'));
   t.after(() => rm(temp, { recursive: true, force: true }));
   const project = path.join(temp, 'Scout');
-  const args = ['agent', 'init', project, '--provider', 'openrouter', '--model', 'fixture-model'];
+  const args = [
+    'agent',
+    'init',
+    project,
+    '--provider',
+    'openrouter',
+    '--model',
+    'fixture-model',
+    '--planning-model',
+    'planning-fixture',
+    '--review-model',
+    'review-fixture',
+  ];
   const result = spawnSync(process.execPath, [cli, ...args], {
     encoding: 'utf8',
     timeout: 20000,
@@ -66,6 +80,8 @@ test('agent init creates an installable private kit, configuration and secret-fr
   const config = JSON.parse(original);
   assert.equal(config.provider.type, 'openrouter');
   assert.equal(config.provider.model, 'fixture-model');
+  assert.deepEqual(config.models, { planning: 'planning-fixture', review: 'review-fixture' });
+  assert.equal(config.limits.minTurnIntervalMs, 1000);
   const manifest = JSON.parse(await readFile(path.join(project, 'package.json'), 'utf8'));
   assert.equal(manifest.scripts.agent, 'scape agent run --project .');
   assert.equal(manifest.dependencies['@scape-wtf/cli'], 'file:vendor/scape-cli.tgz');
@@ -75,11 +91,15 @@ test('agent init creates an installable private kit, configuration and secret-fr
   ]);
   assert.match(await readFile(path.join(project, '.env.example'), 'utf8'), /OPENROUTER_API_KEY=\n/);
   assert.ok(!original.includes('SECRET_DO_NOT_COPY'));
+  const saved =
+    JSON.stringify({ ...config, limits: { ...config.limits, minTurnIntervalMs: 5000 } }, null, 2) +
+    '\n';
+  await writeFile(path.join(project, 'scape.agent.json'), saved);
   assert.equal(
     spawnSync(process.execPath, [cli, ...args], { encoding: 'utf8', timeout: 10000 }).status,
     1,
   );
-  assert.equal(await readFile(path.join(project, 'scape.agent.json'), 'utf8'), original);
+  assert.equal(await readFile(path.join(project, 'scape.agent.json'), 'utf8'), saved);
 });
 
 for (const variant of ['provider', 'custom', 'moss', 'limited'])
@@ -97,11 +117,14 @@ for (const variant of ['provider', 'custom', 'moss', 'limited'])
       const temp = await mkdtemp(path.join(tmpdir(), 'scape-agent-run-'));
       t.after(() => rm(temp, { recursive: true, force: true }));
       let requests = 0,
+        routes = 0,
         speaks = 0,
         leaves = 0,
         observes = 0,
+        guides = 0,
         modelBody = '';
       const failures = [];
+      const conversationRequests = [];
       const observation = {
         protocol: 1,
         sessionId: 'fixture',
@@ -135,6 +158,53 @@ for (const variant of ['provider', 'custom', 'moss', 'limited'])
           const body = JSON.parse(text);
           let result = { ok: true };
           if (req.url === '/v1/chat/completions') {
+            const router = body.tools?.find(
+              t => t.function?.name === 'agent_classify_turn',
+            )?.function;
+            if (router) {
+              routes++;
+              assert.equal(req.headers.authorization, 'Bearer MODEL_SECRET');
+              assert.doesNotMatch(text, /GRANT_SECRET|MODEL_SECRET/);
+              const answers = Object.fromEntries(
+                Object.entries(router.parameters.properties).map(([key, schema]) => {
+                  const preferred = key.endsWith('_action')
+                    ? 'reply'
+                    : key.endsWith('_scope')
+                      ? 'conversation'
+                      : key.endsWith('_tone')
+                        ? 'neutral'
+                        : key === 'mood'
+                          ? 'warm'
+                          : key === 'activity'
+                            ? 'stay'
+                            : 'none';
+                  assert.ok(schema.enum.includes(preferred));
+                  return [key, preferred];
+                }),
+              );
+              res.setHeader('Content-Type', 'application/json');
+              res.end(
+                JSON.stringify({
+                  choices: [
+                    {
+                      finish_reason: 'tool_calls',
+                      message: {
+                        role: 'assistant',
+                        content: null,
+                        tool_calls: [
+                          {
+                            id: 'route',
+                            type: 'function',
+                            function: { name: router.name, arguments: JSON.stringify(answers) },
+                          },
+                        ],
+                      },
+                    },
+                  ],
+                }),
+              );
+              return;
+            }
             if (body.tools?.some(t => t.function?.name === 'agent_review_reply')) {
               assert.equal(req.headers.authorization, 'Bearer MODEL_SECRET');
               assert.doesNotMatch(text, /GRANT_SECRET|MODEL_SECRET/);
@@ -165,6 +235,10 @@ for (const variant of ['provider', 'custom', 'moss', 'limited'])
               return;
             }
             requests++;
+            conversationRequests.push({
+              routes,
+              speechAvailable: body.tools.some(tool => tool.function?.name === 'scape_speak'),
+            });
             modelBody += text;
             assert.equal(req.headers.authorization, 'Bearer MODEL_SECRET');
             assert.ok(!text.includes('GRANT_SECRET'));
@@ -220,6 +294,7 @@ for (const variant of ['provider', 'custom', 'moss', 'limited'])
               observation.revision++;
             }
             if (req.url === '/api/agents/leave') leaves++;
+            if (req.url === '/api/agents/guide') guides++;
           }
           res.setHeader('Content-Type', 'application/json');
           res.end(JSON.stringify(result));
@@ -294,12 +369,42 @@ for (const variant of ['provider', 'custom', 'moss', 'limited'])
         child.once('exit', (code, signal) => resolve({ code, signal })),
       );
       await until(() => speaks === 1 && requests === (custom ? 0 : 2));
+      if (!custom) {
+        assert.deepEqual(
+          conversationRequests,
+          [
+            { routes: 0, speechAvailable: true },
+            { routes: 0, speechAvailable: false },
+          ],
+          'the initial unclassified ready turn still continues after its speech receipt',
+        );
+      }
+      if (limited) {
+        await until(
+          () => guides === 1 && /Paused after 2 tool rounds.*still listening/.test(output),
+        );
+        assert.equal(
+          requests,
+          2,
+          'the second actual tool round exhausts the limit without another generation',
+        );
+      }
       observation.players[0] = { ...observation.players[0], text: 'Hello again', textRevision: 2 };
       observation.revision++;
-      await until(() => speaks === 2 && requests === (custom ? 0 : 4));
+      await until(() => speaks === 2 && requests === (custom ? 0 : 3)).catch(error => {
+        assert.deepEqual(failures, []);
+        error.message += ` (${variant}: speaks=${speaks}, conversation requests=${requests})`;
+        throw error;
+      });
       const count = observes;
       await until(() => observes > count + 2);
-      assert.equal(requests, custom ? 0 : 4, 'idle observations do not call the model');
+      assert.equal(
+        requests,
+        custom ? 0 : 3,
+        'classified conversation ends after publication; idle observations add no finishing generation',
+      );
+      if (!custom) assert.deepEqual(conversationRequests[2], { routes: 1, speechAvailable: true });
+      assert.equal(routes, custom ? 0 : 1, 'only the fresh message uses same-provider routing');
       assert.equal(leaves, 0, 'tool-round exhaustion must not withdraw the agent');
       if (limited) assert.match(output, /Paused after 2 tool rounds.*still listening/);
       child.kill('SIGINT');
@@ -374,11 +479,15 @@ test(
                       ? 'supported'
                       : key === 'relevance'
                         ? 'relevant'
-                        : key.endsWith('_tone')
-                          ? 'neutral'
-                          : key === 'mood'
-                            ? 'warm'
-                            : 'stay',
+                        : key.endsWith('_scope')
+                          ? body.state.speakers[0].text.includes('closer')
+                            ? 'single'
+                            : 'conversation'
+                          : key.endsWith('_tone')
+                            ? 'neutral'
+                            : key === 'mood'
+                              ? 'warm'
+                              : 'stay',
                 },
               ]),
             ),
@@ -483,7 +592,7 @@ test(
     await until(() => observations >= 2);
     observation.players[0] = {
       ...observation.players[0],
-      text: 'Scout, come closer please',
+      text: 'Scout, could you join me a little closer?',
       textRevision: 2,
     };
     observation.revision++;

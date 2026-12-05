@@ -51,7 +51,14 @@ test('dashboard restores terminal raw mode, cursor, listeners and alternate scre
 });
 test('live health, budgets, tabs and owner controls work without debug log strings', async () => {
   const f = fixture({ NO_COLOR: '' });
-  f.view.event({ type: 'identity', name: 'Scout', conversation: 'test', conversationLimit: 0 });
+  f.view.event({
+    type: 'identity',
+    name: 'Scout',
+    conversation: 'test',
+    planning: 'plan-model',
+    review: 'review-model',
+    conversationLimit: 0,
+  });
   f.view.event({
     type: 'diagnostic',
     event: 'conversation_request',
@@ -68,6 +75,8 @@ test('live health, budgets, tabs and owner controls work without debug log strin
   });
   await frame();
   assert.match(f.text, /8 requests \/ unlimited/);
+  assert.match(f.text, /Planning  plan-model/);
+  assert.match(f.text, /Review  review-model/);
   assert.match(f.text, /HTTP 429/);
   assert.doesNotMatch(f.text, /38;2/);
   f.key('k');

@@ -191,13 +191,13 @@ export async function configureDecision({
     await ui.ask('Maximum decision requests per run', {
       value: String(old?.maxRequests ?? 500),
       validate: v => {
-        if (!/^\d+$/.test(v) || Number(v) < 1 || Number(v) > 100000)
-          throw new Error('Choose a whole number from 1 to 100000.');
+        if (!/^\d+$/.test(v) || Number(v) > 100000)
+          throw new Error('Choose a whole number from 0 to 100000; 0 means unlimited.');
       },
     }),
   );
   ui.line(
-    'Decision requests have their own usage cost and limit. On failure or exhaustion, basic world behavior continues for this run.',
+    'Decision requests have their own usage cost and limit; 0 means unlimited. On failure or exhaustion, basic world behavior continues.',
     'muted',
   );
   signal?.throwIfAborted();

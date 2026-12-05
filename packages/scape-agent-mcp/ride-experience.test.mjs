@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { validateRideExperience } from './ride-experience.mjs';
+import { proposedMotionEvidence, validateRideExperience } from './ride-experience.mjs';
 
 const directions = [
   ['➡️', 1, 0],
@@ -245,4 +245,22 @@ test('cooldown-dependent competing landing mechanisms need an unambiguous projec
     () => validateRideExperience(v, placements, { boarding: board }),
     /cooldown|timing/i,
   );
+});
+
+test('optional motion evidence describes changed installed mechanisms without inventing a ride requirement', () => {
+  const old = view([on(2, 3, '➡️'), on(3, 3, '➡️')]);
+  assert.equal(proposedMotionEvidence(old, place(on(6, 5, '🌷'))), undefined);
+  const verified = proposedMotionEvidence(old, place(on(4, 3, '➡️')));
+  assert.equal(verified.status, 'verified');
+  assert.equal(verified.ride.after.distance, 3);
+  const partial = view([], {
+    instruction: 'Install only this partial mechanism; leave its destination unfinished.',
+    palette: [...belts, { emoji: '🪭', walkable: true, triggers: ['push'] }],
+  });
+  const operations = place(on(2, 3, '🪭'));
+  const unverified = proposedMotionEvidence(partial, operations);
+  assert.equal(unverified.status, 'unverified');
+  assert.match(unverified.detail, /installed (?:motion|push)/);
+  assert.equal(unverified.ride, undefined);
+  assert.throws(() => validateRideExperience(partial, operations), { code: 'invalid_edit' });
 });

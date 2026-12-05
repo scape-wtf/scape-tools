@@ -76,6 +76,8 @@ Tasks wait for confirmed movement and interaction results. Failed or cancelled s
 
 Encounter memory stores local metadata without names or transcripts. Optional conversation notes save explicitly requested preferences. Enable notes through Configure; ordinary conversation is not automatically saved.
 
+On compatible hosts, explicit notes are owner-only and stored by Scape; inspect or delete them in the running CLI dashboard. The standalone notes command below addresses legacy local notes only and does not list remote companion notes.
+
 Use `scape agent memory` and `scape agent memory notes` with `list`, `clear`, `enable`, `disable` or `forget <id>`. Stop the managed agent before changing these stores. Disabling preserves records; clearing removes them. See [memory commands](https://developer.scape.wtf/reference/cli#memory-commands).
 
 ## Interactive MCP testing

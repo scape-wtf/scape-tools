@@ -25,6 +25,32 @@ export function usable(object, scene) {
       (object.emoji === '🪜' && object.isEntry && (object.floor ?? 0) === 1))
   );
 }
+// A complete finite observed route can need more time than a short interaction.
+// This is a client wait budget, never permission or proof of completing the route.
+function rideCompletionBudget(scene, start) {
+  const directions = new Map([
+    ['➡️', [1, 0]],
+    ['⬇️', [0, 1]],
+    ['⬅️', [-1, 0]],
+    ['⬆️', [0, -1]],
+  ]);
+  const seen = new Set();
+  let point = start;
+  for (let count = 0; count <= 256; count++) {
+    const matches = (scene?.objects ?? []).filter(
+      o => (o.floor ?? 0) === (scene.floor ?? 0) && o.x === point.x && o.y === point.y,
+    );
+    if (matches.length > 1) return 45000;
+    const object = matches[0],
+      direction = object && !object.isEntry && directions.get(object.conveyorEmoji ?? object.emoji);
+    if (!direction) return Math.max(45000, count * 250 + 5000);
+    const key = `${point.x},${point.y}`;
+    if (!object.conveyorComponentComplete || seen.has(key)) return 45000;
+    seen.add(key);
+    point = { x: point.x + direction[0], y: point.y + direction[1] };
+  }
+  return 45000;
+}
 /** Find a reachable standing cell, not just a geometrically adjacent destination. */
 export function objectDestination(state, object, canStand = () => true) {
   const self = state.self,
@@ -90,6 +116,7 @@ export function objectDestination(state, object, canStand = () => true) {
 /** One bounded, cancellable goal. Arrival always comes from a fresh observation. */
 export function createObjectGoals({ context, now, call, canStand }) {
   let goal,
+    completion,
     inspectUntil = 0;
   const visited = new Map();
   const mark = id => {
@@ -100,6 +127,9 @@ export function createObjectGoals({ context, now, call, canStand }) {
     get current() {
       return goal;
     },
+    get completion() {
+      return completion && structuredClone(completion);
+    },
     get busy() {
       return !!goal || now() < inspectUntil;
     },
@@ -107,6 +137,7 @@ export function createObjectGoals({ context, now, call, canStand }) {
       return now() - (visited.get(id) ?? -Infinity) < 300000;
     },
     clear() {
+      completion = undefined;
       goal = undefined;
       inspectUntil = 0;
     },
@@ -114,6 +145,7 @@ export function createObjectGoals({ context, now, call, canStand }) {
       return !!goal && now() >= goal.expiresAt;
     },
     async start(target, use, player, tools) {
+      completion = undefined;
       goal = undefined;
       inspectUntil = 0;
       const state = context.observation,
@@ -169,7 +201,27 @@ export function createObjectGoals({ context, now, call, canStand }) {
         await cancel();
         return false;
       }
-      if (!object || state.self?.floor !== current.floor) {
+      const onBelt = state.scene?.objects.some(
+        o =>
+          (o.floor ?? current.floor) === current.floor &&
+          o.x === state.self?.x &&
+          o.y === state.self?.y &&
+          isConveyor(o),
+      );
+      // Once the accepted interaction has physically boarded, the entrance is
+      // historical identity, not a requirement to keep seeing it while riding.
+      // Acceptance alone (still standing beside it) does not retire this guard.
+      if (
+        current.riding &&
+        object &&
+        state.interacting &&
+        onBelt &&
+        (state.self?.x !== current.entry.x || state.self?.y !== current.entry.y)
+      ) {
+        current.boarded = true;
+        current.observedOnBelt ??= { x: state.self.x, y: state.self.y, floor: current.floor };
+      }
+      if ((!object && !current.boarded) || state.self?.floor !== current.floor) {
         await cancel();
         throw fail('stale_target');
       }
@@ -193,7 +245,18 @@ export function createObjectGoals({ context, now, call, canStand }) {
       if (current.riding) {
         if (state.self?.x !== current.entry.x || state.self?.y !== current.entry.y)
           current.started = true;
-        if (current.started && !state.interacting) {
+        // Driver timeout or a proposed departure does not prove a landing.
+        // The normal goal deadline still bounds an unconfirmed/stalled ride.
+        if (current.started && !state.interacting && !onBelt) {
+          // Sparse observations may miss boarding. Never substitute the requested
+          // target for a position actually observed, or infer the whole route/audio.
+          completion = {
+            kind: 'conveyor_exit',
+            requestedTarget: current.requested,
+            target: current.target,
+            ...(current.observedOnBelt ? { observedOnBelt: current.observedOnBelt } : {}),
+            exit: { x: state.self.x, y: state.self.y, floor: current.floor },
+          };
           goal = undefined;
           mark(current.requested);
         }
@@ -203,6 +266,12 @@ export function createObjectGoals({ context, now, call, canStand }) {
         // A piano interaction is movement onto the key. Acceptance is not a
         // played note; wait for its confirmed position before the next score step.
         if (state.self?.x === object.x && state.self?.y === object.y && !state.interacting) {
+          completion = {
+            kind: 'surface_entry',
+            requestedTarget: current.requested,
+            target: current.target,
+            position: { x: state.self.x, y: state.self.y, floor: current.floor },
+          };
           goal = undefined;
           mark(current.requested);
           return true;
@@ -223,6 +292,7 @@ export function createObjectGoals({ context, now, call, canStand }) {
             if (isConveyor(object)) {
               current.riding = true;
               current.entry = entry;
+              current.expiresAt = now() + rideCompletionBudget(state.scene, object);
             } else current.entering = true;
             return true;
           }

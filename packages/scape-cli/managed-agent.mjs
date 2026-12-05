@@ -161,6 +161,33 @@ async function collectProfile({
     signal,
     fetchImpl,
   });
+  const models = {};
+  const sameProvider =
+    previous?.config.provider?.type === provider.type &&
+    previous?.config.provider?.baseUrl === provider.baseUrl;
+  ui.line(
+    'Planning and review use this provider and key. Leave a role blank to use the conversation model.',
+    'muted',
+  );
+  for (const [role, label] of [
+    ['planning', 'Planning model (optional)'],
+    ['review', 'Review model (optional)'],
+  ]) {
+    const value = await ui.ask(label, {
+      required: false,
+      value: sameProvider ? (previous?.config.models?.[role] ?? '') : '',
+      validate: value => {
+        if (
+          value &&
+          (value.length > 200 || value.trim() !== value || /[\p{Cc}\p{Cf}]/u.test(value))
+        )
+          throw new Error(
+            'Use a model ID up to 200 characters without surrounding spaces or control characters.',
+          );
+      },
+    });
+    if (value) models[role] = value;
+  }
   ui.line('Use 0 for unlimited conversation requests. Provider charges still apply.', 'muted');
   const maxModelCalls = Number(
     await ui.ask('Maximum model requests per run', {
@@ -219,6 +246,7 @@ async function collectProfile({
     instructions,
     avatar,
     provider,
+    ...(Object.keys(models).length ? { models } : {}),
     ...(decision ? { decision } : {}),
     behavior,
     memory: { enabled: memoryEnabled === 'on', conversationNotes: conversationNotes === 'on' },
@@ -243,6 +271,11 @@ async function collectProfile({
     `Behavior  ${style === 'model' ? 'Model only' : style === 'stationary' ? 'Social, stay put' : 'Social and curious'}`,
   );
   ui.line(`Conversation  ${provider.type} · ${provider.model}`);
+  ui.line(`Planning  ${config.models?.planning ?? provider.model}`);
+  ui.line(`Review  ${config.models?.review ?? provider.model}`);
+  ui.line(
+    `Output limits  ${config.limits.maxOutputTokens} conversation/planning · ${config.limits.maxReviewOutputTokens ?? config.limits.maxOutputTokens} review`,
+  );
   ui.line(
     `Decisions  ${decision ? `${decision.type} · ${decision.model || 'custom adapter'}` : 'Shared rules'}`,
   );
@@ -253,7 +286,7 @@ async function collectProfile({
   ui.line(`Logs  ${logLevel === 'debug' ? 'Detailed' : 'Standard'}`);
   ui.line(`Reply traces  ${config.logging.traceReplies ? 'On · private local file' : 'Off'}`);
   ui.line(
-    `Request limits  ${maxModelCalls === 0 ? 'Unlimited' : maxModelCalls} conversation${decision ? ` · ${decision.maxRequests} decision` : ''}`,
+    `Request limits  ${maxModelCalls === 0 ? 'Unlimited' : maxModelCalls} conversation${decision ? ` · ${decision.maxRequests === 0 ? 'Unlimited' : decision.maxRequests} decision` : ''}`,
     'muted',
   );
   ui.line(
@@ -368,6 +401,11 @@ export async function managedAgent(
       ui.line(`Reply traces  ${config.logging.traceReplies ? 'On · private local file' : 'Off'}`);
       ui.line(
         `${config.name} · ${config.provider?.type || 'custom policy'} · ${config.provider?.model || ''}`,
+      );
+      ui.line(`Planning  ${config.models?.planning ?? config.provider?.model ?? 'Custom policy'}`);
+      ui.line(`Review  ${config.models?.review ?? config.provider?.model ?? 'Custom policy'}`);
+      ui.line(
+        `Output limits  ${config.limits.maxOutputTokens} conversation/planning · ${config.limits.maxReviewOutputTokens ?? config.limits.maxOutputTokens} review`,
       );
       ui.line(
         `Decisions  ${config.decision ? `${config.decision.type} · ${config.decision.model || 'custom adapter'}` : 'basic world behavior'}`,

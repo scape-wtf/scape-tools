@@ -1,5 +1,5 @@
 import { taskTool } from './tasks.mjs';
-import { openConversationNotes } from './notes.mjs';
+import { openAgentConversationNotes, awaitNotesHost } from './remote-notes.mjs';
 import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -45,6 +45,7 @@ export async function runAgent({
   assetDirectory,
   memoryDirectory,
   conversationHandoff,
+  requireRemoteNotes = false,
   onState = () => {},
   onEvent = () => {},
   onControls = () => {},
@@ -67,6 +68,10 @@ export async function runAgent({
       );
     }
   const config = parseAgentConfig(raw);
+  if (conversationHandoff && config.memory.conversationNotes)
+    throw new Error('Conversation notes cannot be combined with a resumable conversation handoff.');
+  if (requireRemoteNotes && !config.memory.conversationNotes)
+    throw new Error('Remote owner notes require conversation notes to be enabled in the runner.');
   const emit = event => {
     try {
       onEvent(event);
@@ -80,6 +85,8 @@ export async function runAgent({
     type: 'identity',
     name: config.name,
     conversation: config.provider?.model,
+    planning: config.models?.planning ?? config.provider?.model,
+    review: config.models?.review ?? config.provider?.model,
     decision: config.decision?.model,
     conversationLimit: config.limits.maxModelCalls,
     decisionLimit: config.decision?.maxRequests,
@@ -108,7 +115,7 @@ export async function runAgent({
   for (const name of processSignals) process.once(name, stop);
   const client = new Client({ name: 'scape-persistent-agent', version: '0.1.0' });
   let embeddedServer;
-  let decision, encounterStore, replyTrace, noteStore, currentAgent, runnerTools;
+  let decision, encounterStore, replyTrace, noteStore, noteBackend, currentAgent, runnerTools;
   try {
     shutdown.signal.throwIfAborted();
     if (config.logging.traceReplies)
@@ -153,7 +160,19 @@ export async function runAgent({
           stderr: 'pipe',
         }),
       );
-    const tools = (runnerTools = mcpTools(client));
+    const transportTools = mcpTools(client);
+    const tools = (runnerTools = {
+      async call(name, args, options) {
+        const result = await transportTools.call(name, args, options);
+        if (
+          name === 'scape_travel' &&
+          result?.accepted === true &&
+          typeof result.requiresReassignment === 'boolean'
+        )
+          emit({ type: 'travel', requiresReassignment: result.requiresReassignment });
+        return result;
+      },
+    });
     if (!token) {
       const pair = await tools.call(
         'scape_pair',
@@ -162,7 +181,9 @@ export async function runAgent({
       );
       log(`Approve code ${pair.code} in Scape → Settings → Developer → Agents.`);
     }
-    const { tools: toolDefinitions } = await client.listTools();
+    const { tools: availableTools } = await client.listTools();
+    // Memory authority is private runner plumbing, never a model-callable tool.
+    const toolDefinitions = availableTools.filter(tool => tool.name !== 'scape_memory');
     const budget = { calls: 0, nextTurn: 0 },
       memories = new Map();
     const shared = !policyFactory && config.behavior.enabled;
@@ -177,24 +198,15 @@ export async function runAgent({
           onError: log,
         });
     }
-    if (shared && config.memory.conversationNotes) {
-      try {
-        noteStore = await openConversationNotes({
-          directory: memoryDirectory ?? path.join(base, '.scape-memory'),
-        });
-        emit({ type: 'memory', notes: noteStore.list() });
-      } catch {
-        log(
-          'Conversation notes unavailable · continuing without saved notes. Check private local storage permissions.',
-        );
-      }
-    }
     const refreshMemory = () => emit({ type: 'memory', notes: noteStore?.list() ?? [] });
     onControls({
       cancelTask: () => currentAgent?.cancelTask?.(),
-      refreshMemory,
+      async refreshMemory() {
+        await noteStore?.manage?.({ signal: shutdown.signal });
+        refreshMemory();
+      },
       async forgetMemory(id) {
-        await noteStore?.forget(id);
+        await noteStore?.forget(id, { signal: shutdown.signal });
         refreshMemory();
       },
     });
@@ -211,6 +223,7 @@ export async function runAgent({
     };
     const createAgent = context => {
       if (policyFactory) return policyFactory(context);
+      noteStore?.observe?.(context.observation);
       const policy = createModelPolicy({
         useVerifiedSkills,
         config,
@@ -222,7 +235,9 @@ export async function runAgent({
         budget,
         conversationHandoff,
         onEvent: emit,
-        onReplyTrace: record => replyTrace?.write(record),
+        // A paraphrased draft can reveal saved text even after removing savedNotes.
+        // Remote owner notes never enter the durable reply recorder.
+        onReplyTrace: record => (noteBackend === 'remote' ? undefined : replyTrace?.write(record)),
         instructions: shared ? behaviorInstructions : '',
       });
       currentAgent = shared
@@ -248,6 +263,8 @@ export async function runAgent({
         mayReportWork: job => social.mayReportWork?.(job) ?? true,
         priorDisplaysForJob: job => social.priorDisplaysForJob?.(job),
         priorMovesForJob: job => social.priorMovesForJob?.(job),
+        referenceContextForJob: (job, view) => social.referenceContextForJob?.(job, view),
+        authorityForJob: (job, view) => social.authorityForJob?.(job, view),
         priorScoreForJob: job => social.priorScoreForJob?.(job),
         priorDesignForJob: (job, revision) => social.priorDesignForJob?.(job, revision),
         priorRideForJob: (job, revision) => social.priorRideForJob?.(job, revision),
@@ -262,6 +279,7 @@ export async function runAgent({
       return {
         ...social,
         onObservation(state, events, ctx) {
+          noteStore?.observe?.(state);
           social.onObservation?.(state, events, ctx);
           work(
             state.worldWorkPending === true,
@@ -287,9 +305,50 @@ export async function runAgent({
         onState('connecting');
         let entry;
         do {
-          entry = await tools.call('scape_enter', {}, { signal: shutdown.signal });
+          entry = await tools.call(
+            'scape_enter',
+            {},
+            {
+              signal: shutdown.signal,
+              ...(shared ? { requestContext: { version: 1 } } : {}),
+            },
+          );
           if (!entry.entered) await delay(1500, undefined, { signal: shutdown.signal });
         } while (!entry.entered);
+        if (shared) {
+          entry.observation = await awaitNotesHost({
+            observation: entry.observation,
+            tools,
+            signal: shutdown.signal,
+          });
+        }
+        if (shared && config.memory.conversationNotes) {
+          const remote = entry.observation?.limits?.ownerNotes === 1;
+          if ((requireRemoteNotes || noteBackend === 'remote') && !remote)
+            throw new Error('This Scape host does not support authenticated owner notes.');
+          if (remote && noteBackend === 'local') {
+            await noteStore.close();
+            noteStore = undefined;
+            memories.clear();
+          }
+          if (!noteStore) {
+            try {
+              noteStore = await openAgentConversationNotes({
+                observation: entry.observation,
+                tools,
+                directory: memoryDirectory ?? path.join(base, '.scape-memory'),
+                requireRemoteNotes,
+              });
+              noteBackend = remote ? 'remote' : 'local';
+              refreshMemory();
+            } catch (error) {
+              if (requireRemoteNotes || entry.observation?.limits?.ownerNotes === 1) throw error;
+              log(
+                'Conversation notes unavailable · continuing without saved notes. Check private local storage permissions.',
+              );
+            }
+          } else noteStore.observe?.(entry.observation);
+        }
         await tools.call('scape_set_avatar', config.avatar, { signal: shutdown.signal });
         emit({ type: 'world', room: entry.observation.room });
         onState('listening');

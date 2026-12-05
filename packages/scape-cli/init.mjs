@@ -17,7 +17,7 @@ export function useKitArchives(manifest) {
 
 export function useRegistryPackages(manifest) {
   manifest.dependencies['@scape-wtf/sdk'] = '0.3.6';
-  manifest.devDependencies['@scape-wtf/cli'] = '0.1.13';
+  manifest.devDependencies['@scape-wtf/cli'] = '0.1.14';
   delete manifest.resolutions;
 }
 

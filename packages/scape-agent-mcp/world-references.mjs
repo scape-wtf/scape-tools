@@ -157,16 +157,14 @@ export function worldReferences({
   signal,
 }) {
   let hits = [],
-    selected,
-    searched = false;
+    selected;
   return {
     get evidence() {
-      return searched
+      return hits.length
         ? { results: hits.map(({ title, source }, i) => ({ id: i + 1, title, source })), selected }
         : undefined;
     },
     async search(query, provider = braveKey ? 'web' : 'commons') {
-      searched = true;
       hits = [];
       selected = undefined;
       if (typeof query !== 'string' || !query.trim() || query.length > 120)

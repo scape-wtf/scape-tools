@@ -40,6 +40,42 @@ test('historical names resolve before placement or additional materials', () => 
   assert.equal(historyRequest('Undo the sunrise garden, except the lamps'), undefined);
 });
 
+test('a finish property is not a request to resume a saved project', () => {
+  const saved = { ...garden, instruction: 'Build a blue cabinet with a matte finish' };
+  for (const instruction of [
+    'Change the cabinet color. Keep its brightness, finish, position and wiring unchanged.',
+    'Change the cabinet color and keep its finish unchanged.',
+    'Keep the cabinet brightness, finish and position unchanged.',
+    'Paint the finish line blue.',
+  ])
+    assert.equal(requestedProject(instruction, [saved]), undefined, instruction);
+  for (const instruction of [
+    'Finish the sunrise garden.',
+    'Please finish the sunrise garden.',
+    'Could you please finish the sunrise garden?',
+    'Finish it.',
+    'Resume the sunrise garden we built yesterday.',
+  ])
+    assert.deepEqual(requestedProject(instruction, [garden]), { id: garden.id }, instruction);
+});
+
+test('addressed finish commands normalize only the known agent name', () => {
+  for (const [instruction, agentName] of [
+    ['Chucky, finish the sunrise garden.', 'Chucky'],
+    ['CHUCKY: please finish the sunrise garden.', 'Chucky · AI'],
+    ['Chucky, could you please finish the sunrise garden?', 'Chucky'],
+    ['Chucky finish it.', 'Chucky'],
+  ])
+    assert.deepEqual(requestedProject(instruction, [garden], agentName), { id: garden.id });
+  for (const instruction of [
+    'Alex, finish the sunrise garden.',
+    'Chuckys, finish the sunrise garden.',
+    'Chucky, change the sunrise garden color and keep its finish unchanged.',
+  ])
+    assert.equal(requestedProject(instruction, [garden], 'Chucky'), undefined, instruction);
+  assert.equal(requestedProject('Chucky, finish the sunrise garden.', [garden]), undefined);
+});
+
 // Construct a fresh handler each turn. No in-process build, project, owner or model state survives.
 async function run(instruction, projects, opts = {}) {
   const calls = [],
@@ -67,7 +103,7 @@ async function run(instruction, projects, opts = {}) {
             step: 0,
             revision: 35,
             chat: true,
-            agentName: 'Scout',
+            agentName: opts.agentName ?? 'Scout',
             floor: 0,
             build: null,
             selectedProject: opts.selected,
@@ -78,8 +114,8 @@ async function run(instruction, projects, opts = {}) {
             area: project
               ? { minX: 31, minY: 7, maxX: 51, maxY: 27 }
               : { minX: -9, minY: -9, maxX: 11, maxY: 11 },
-            items: [],
-            palette: [],
+            items: opts.items ?? [],
+            palette: opts.palette ?? [],
             reservedCells: [],
           };
         }
@@ -107,7 +143,9 @@ async function run(instruction, projects, opts = {}) {
                   function: {
                     name: 'finish',
                     arguments: JSON.stringify({
-                      operations: [{ op: 'place', items: [{ x: 43, y: 16, emoji: '🌻' }] }],
+                      operations: opts.operations ?? [
+                        { op: 'place', items: [{ x: 43, y: 16, emoji: '🌻' }] },
+                      ],
                       more: false,
                     }),
                   },
@@ -122,6 +160,36 @@ async function run(instruction, projects, opts = {}) {
   await handler(true);
   return { calls, spoken, turns, submits: calls.filter(c => c.action === 'submit') };
 }
+test('ordinary property revision inspects current objects despite a changed saved project', async () => {
+  const instruction =
+    'Change only the color of that Amber vessel to #ef4444. Keep its brightness, finish, position and wiring unchanged, and leave everything else alone. Afterwards step away from the Lumen reed and back onto it once to demonstrate the new color.';
+  const prior = {
+    ...garden,
+    instruction:
+      "Use the existing Lumen reed to make the existing Amber vessel light up #3b82f6 at brightness 0.65 whenever someone steps onto the trigger. Keep their positions, the light's finish and all other scenery unchanged. Then step onto the trigger once to show me it works.",
+  };
+  const values = { color: '#3b82f6', brightness: 0.65, finish: 'etched' };
+  const operation = { op: 'configure', id: '3,2,🧊', values: { color: '#ef4444' } };
+  const result = await run(instruction, [prior], {
+    changed: true,
+    items: [{ id: operation.id, x: 3, y: 2, emoji: '🧊', configuration: values }],
+    operations: [operation],
+  });
+  assert.equal(result.turns.length, 1, 'ordinary current-object edit must reach its planner');
+  assert.ok(result.calls.filter(c => c.action === 'inspect').every(c => c.project === undefined));
+  assert.deepEqual(result.turns[0].view.items[0].configuration, values);
+  assert.equal(result.submits.length, 1);
+  assert.deepEqual(result.submits[0].operations, [operation]);
+  assert.equal(result.submits[0].revision, 35);
+  const stale = await run('Finish the sunrise garden.', [garden], { changed: true });
+  assert.equal(
+    stale.turns.length,
+    0,
+    'real project continuation still requires matching saved state',
+  );
+  assert.equal(stale.submits[0].operations, undefined);
+  assert.match(stale.spoken[0], /changed/);
+});
 test('fresh runner resolves named work away from the speaker and uses current signed evidence', async () => {
   const { calls, submits, turns } = await run(
     'Continue the sunrise garden we built yesterday with a sunflower',
@@ -141,6 +209,34 @@ test('fresh runner resolves named work away from the speaker and uses current si
     assert.match(stale.spoken[0], /changed/);
     assert.equal(stale.submits[0].operations, undefined);
   }
+});
+
+test('addressed finish routes to its saved project and retains the stale-state gate', async () => {
+  const current = await run('Chucky, finish the sunrise garden.', [garden], {
+    agentName: 'Chucky',
+  });
+  assert.deepEqual(current.calls.slice(0, 2), [
+    { action: 'inspect' },
+    { action: 'inspect', project: garden.id },
+  ]);
+  assert.equal(current.turns.length, 1);
+  const stale = await run('Chucky, finish the sunrise garden.', [garden], {
+    agentName: 'Chucky',
+    changed: true,
+  });
+  assert.equal(stale.turns.length, 0);
+  assert.equal(stale.submits[0].operations, undefined);
+  assert.match(stale.spoken[0], /changed/);
+  const property = await run(
+    'Chucky, change the sunrise garden color and keep its finish unchanged.',
+    [garden],
+    {
+      agentName: 'Chucky',
+      changed: true,
+    },
+  );
+  assert.ok(property.calls.filter(c => c.action === 'inspect').every(c => c.project === undefined));
+  assert.equal(property.turns.length, 1);
 });
 test('fresh runners speak ambiguity, accept an authority-resolved chat answer and report conflicts', async () => {
   const asked = await run('Scout, undo the garden', [garden, other]);

@@ -19,7 +19,7 @@ Usage:
   scape agent memory forget <visitor-id>
   scape agent memory notes [list|clear|enable|disable]
   scape agent memory notes forget <note-id>
-  scape agent init <new-directory> [--provider <name>] [--model <id>] [--base-url <url>]
+  scape agent init <new-directory> [--provider <name>] [--model <id>] [--base-url <url>] [--planning-model <id>] [--review-model <id>]
   scape agent run --project <directory>
   scape agent mcp config
   scape agent mcp serve
@@ -85,9 +85,13 @@ export async function main(args = process.argv.slice(2)) {
   if (domain === 'agent' && rest[0] === 'init' && rest[1] && !rest[1].startsWith('--')) {
     const options = {};
     for (let i = 2; i < rest.length; i += 2) {
-      const key = { '--provider': 'provider', '--model': 'model', '--base-url': 'baseUrl' }[
-        rest[i]
-      ];
+      const key = {
+        '--provider': 'provider',
+        '--model': 'model',
+        '--base-url': 'baseUrl',
+        '--planning-model': 'planningModel',
+        '--review-model': 'reviewModel',
+      }[rest[i]];
       if (!key || !rest[i + 1] || rest[i + 1].startsWith('--') || key in options)
         throw new Error(`Unknown command or invalid arguments.\n\n${help}`);
       options[key] = rest[i + 1];

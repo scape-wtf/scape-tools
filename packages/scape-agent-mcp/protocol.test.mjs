@@ -145,6 +145,7 @@ for (const umbrella of [false, true]) {
           'scape_inspect_gizmo',
           'scape_interact',
           'scape_leave',
+          'scape_memory',
           'scape_move_to',
           'scape_observe',
           'scape_pair',
@@ -152,9 +153,11 @@ for (const umbrella of [false, true]) {
           'scape_speak',
           'scape_step',
           'scape_stop',
+          'scape_travel',
           'scape_use_gizmo',
           'scape_world_status',
           'scape_world_work',
+          'scape_worlds',
         ]);
         const call = async (name, args = {}) => {
           const result = await client.callTool({ name, arguments: args });
@@ -279,7 +282,7 @@ for (const umbrella of [false, true]) {
         JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }) + '\n',
       );
       const listed = await request(2, 'tools/list', {});
-      assert.equal(listed.result.tools.length, 22);
+      assert.equal(listed.result.tools.length, 25);
       const exited = new Promise(resolve => child.once('exit', resolve));
       child.stdin.end();
       assert.equal(await exited, 0);

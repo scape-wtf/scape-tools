@@ -1,3 +1,4 @@
+import { setTimeout as delay } from 'node:timers/promises';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
@@ -20,6 +21,107 @@ const state = sessionId => ({
   room: 'world',
   self: { id: 'agent' },
   players: [],
+});
+
+test('accepted world change immediately starts a fresh session without treating it as network failure', async () => {
+  let connections = 0;
+  const waits = [];
+  await recoverConnection({
+    signal: new AbortController().signal,
+    connect: async () => state(String(++connections)),
+    run: async () => {
+      if (connections === 1) throw Object.assign(new Error('travel'), { code: 'world_changed' });
+    },
+    wait: async ms => waits.push(ms),
+  });
+  assert.equal(connections, 2);
+  assert.deepEqual(waits, [0]);
+  assert.doesNotMatch(connectionRetryMessage({ code: 'world_changed' }, 0), /interrupted|Retrying/);
+});
+
+test('post-travel session retirement retries entry with the same bearer without replaying travel', async () => {
+  const requests = [],
+    waits = [],
+    diagnostics = [];
+  let entries = 0,
+    runs = 0;
+  const agent = new ScapeAgent({
+    origin: 'https://fixture.invalid',
+    token: 'stable-owner-bearer',
+    request: async (url, init) => {
+      requests.push({ action: url.split('/').at(-1), authorization: init.headers.Authorization });
+      if (url.endsWith('/link/poll')) return Response.json({ approved: true });
+      if (url.endsWith('/enter')) {
+        entries++;
+        if (entries === 2 || entries === 3)
+          return Response.json(
+            { code: 'session_retiring', error: 'PRIVATE old visit is closing' },
+            { status: 409 },
+          );
+        return Response.json(state(entries === 1 ? 'before-travel' : 'after-travel'));
+      }
+      assert.ok(url.endsWith('/travel'));
+      return Response.json({ accepted: true, from: 'garden', to: 'beach' });
+    },
+  });
+  await recoverConnection({
+    signal: new AbortController().signal,
+    async connect() {
+      assert.equal((await agent.pairingStatus()).approved, true);
+      return agent.enter({ version: 1 });
+    },
+    async run(observation) {
+      runs++;
+      if (observation.sessionId === 'before-travel') {
+        await agent.action('travel', { to: 'beach' }, 'one-accepted-travel');
+        throw Object.assign(new Error('Entering destination'), { code: 'world_changed' });
+      }
+      assert.equal(observation.sessionId, 'after-travel');
+    },
+    onRetry: (milliseconds, error) => diagnostics.push(connectionRetryMessage(error, milliseconds)),
+    wait: async milliseconds => waits.push(milliseconds),
+  });
+  assert.equal(entries, 4);
+  assert.equal(runs, 2, 'no policy runs while the previous visit is still closing');
+  assert.deepEqual(waits, [0, 1000, 2000]);
+  assert.equal(requests.filter(request => request.action === 'travel').length, 1);
+  assert.deepEqual(
+    [...new Set(requests.map(request => request.authorization))],
+    ['Bearer stable-owner-bearer'],
+  );
+  assert.ok(
+    diagnostics
+      .slice(1)
+      .every(message => /session_retiring/.test(message) && /closing/.test(message)),
+  );
+  assert.doesNotMatch(diagnostics.join('\n'), /PRIVATE/);
+  assert.equal(connectionFailure({ code: 'session_retiring', status: 401 }), false);
+  assert.equal(connectionFailure({ code: 'session_retiring', status: 403 }), false);
+  assert.equal(connectionFailure({ code: 'different_conflict', status: 409 }), false);
+});
+
+test('session-retiring backoff respects shutdown instead of spinning or re-entering', async () => {
+  const controller = new AbortController();
+  let attempts = 0;
+  await assert.rejects(
+    recoverConnection({
+      signal: controller.signal,
+      async connect() {
+        attempts++;
+        throw Object.assign(new Error('Closing'), { code: 'session_retiring', status: 409 });
+      },
+      async run() {
+        assert.fail('cannot run before entry succeeds');
+      },
+      async wait(milliseconds, _, { signal }) {
+        assert.equal(milliseconds, 1000);
+        controller.abort();
+        signal.throwIfAborted();
+      },
+    }),
+    { name: 'AbortError' },
+  );
+  assert.equal(attempts, 1);
 });
 
 test('FR-153: network failures and expired presence re-enter, but denied access stops recovery', async () => {
@@ -412,3 +514,133 @@ test('BUG-173: conversation retries distinguish HTTP, network, output and timeou
     assert.doesNotMatch(messages[0], /PRIVATE_|Bearer|https?:\/\//);
   }
 });
+
+test(
+  'BUG-636: network invalidation of queued work retains retryable cause through actual bridge/runtime',
+  { timeout: 5000 },
+  async t => {
+    const deferred = () => {
+      let resolve;
+      const promise = new Promise(r => (resolve = r));
+      return { promise, resolve };
+    };
+    let entered = 0,
+      leave = 0,
+      publish,
+      fail;
+    const speech = [];
+    const blockerStarted = deferred(),
+      releaseBlocker = deferred(),
+      firstObservation = deferred();
+    const state = (revision = 1) => ({
+      sessionId: 'session-' + entered,
+      revision,
+      status: 'connected',
+      room: 'world',
+      self: { id: 'agent' },
+      players: [],
+    });
+    const client = {
+      pairingStatus: async () => ({ approved: true }),
+      enter: async () => {
+        entered++;
+        return state();
+      },
+      watch: (next, error) => {
+        publish = next;
+        fail = error;
+        return () => {};
+      },
+      action: async () => {
+        blockerStarted.resolve();
+        await releaseBlocker.promise;
+        return { ok: true };
+      },
+      speak: async text => {
+        speech.push(text);
+        return { ok: true };
+      },
+      leave: async () => {
+        leave++;
+        return { ok: true };
+      },
+    };
+    const bridge = new AgentBridge(client);
+    t.after(() => bridge.close());
+    const tools = mcpTools({
+      async callTool({ name, arguments: args }, _, options) {
+        try {
+          let result;
+          if (name === 'scape_enter') result = await bridge.enter(options?.signal);
+          else if (name === 'scape_leave') result = await bridge.leave();
+          else if (name === 'scape_speak')
+            result = await bridge.speak(args.text, args.commandId, options?.signal);
+          else if (name === 'scape_observe') {
+            result = await bridge.observe(args, options?.signal);
+            if (entered === 1) firstObservation.resolve();
+          } else if (name === 'scape_world_status') return { structuredContent: {} };
+          else throw Error('Unexpected ' + name);
+          return { structuredContent: result };
+        } catch (error) {
+          return {
+            isError: true,
+            structuredContent: {
+              error: error.message,
+              code: error.code,
+              status: error.status,
+              ...connectionDetails(error),
+            },
+          };
+        }
+      },
+    });
+    const retries = [];
+    const running = recoverConnection({
+      signal: new AbortController().signal,
+      connect: async () => {
+        const entry = await tools.call('scape_enter');
+        if (entered === 1) publish(state(2));
+        return entry.observation;
+      },
+      run: initialObservation =>
+        runAgentSession({
+          tools,
+          initialObservation,
+          createAgent: context => ({
+            async onTurn() {
+              if (entered === 2) {
+                await context.tools.call('scape_speak', { text: 'fresh session' });
+                context.stop();
+                return;
+              }
+              const blocking = bridge.worldStatus();
+              const queued = context.tools.call('scape_speak', { text: 'stale action' });
+              await Promise.all([blocking, queued]);
+            },
+          }),
+        }),
+      onRetry: (ms, e) => retries.push({ ms, code: e.code }),
+      wait: async () => {},
+    });
+    const checked = assert.doesNotReject(
+      running,
+      'a temporary network failure should recover rather than fatally stop',
+    );
+    await blockerStarted.promise;
+    await firstObservation.promise;
+    await delay(1);
+    fail(
+      Object.assign(new Error('private-network-details'), {
+        code: 'connection_lost',
+        operation: 'observe',
+        reason: 'connection_reset',
+      }),
+    );
+    releaseBlocker.resolve();
+    await checked;
+    assert.equal(entered, 2);
+    assert.deepEqual(speech, ['fresh session']);
+    assert.ok(leave >= 1);
+    assert.equal(retries[0].code, 'connection_lost');
+  },
+);

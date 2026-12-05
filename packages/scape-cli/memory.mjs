@@ -18,7 +18,8 @@ export async function memoryCommand(
     throw new Error('Use scape agent memory list, forget <visitor-id>, clear, enable or disable.');
   let release, store;
   try {
-    ui.heading(notes ? 'Conversation notes' : 'Encounter memory');
+    ui.heading(notes ? 'Legacy local conversation notes' : 'Encounter memory');
+    if (notes) ui.line('Remote owner notes are managed in the running agent dashboard.', 'muted');
     if (action !== 'list') release = await lockProfile(directory);
     const profile = await readProfile(directory);
     if (!profile) {

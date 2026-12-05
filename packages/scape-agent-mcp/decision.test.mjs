@@ -34,6 +34,118 @@ const compatible = {
   minIntervalMs: 250,
 };
 
+test('BUG-656: oversized decision context skips locally without consuming budget or suspending later reviews', async () => {
+  const events = [];
+  let calls = 0;
+  const client = await createDecisionClient({
+    config: { ...compatible, maxRequests: 1 },
+    onDiagnostic: (event, fields) => events.push({ event, ...fields }),
+    fetchImpl: async () => {
+      calls++;
+      return Response.json({ answers });
+    },
+  });
+  const requestOfSize = size => {
+    const request = { state: { draft: '' }, questions };
+    request.state.draft = 'x'.repeat(size - JSON.stringify(request).length);
+    assert.equal(JSON.stringify(request).length, size);
+    return request;
+  };
+  try {
+    for (const size of [128001, 256000]) {
+      assert.equal(await client.evaluate(requestOfSize(size)), null);
+      assert.equal(client.available, true);
+      assert.equal(calls, 0);
+    }
+    assert.deepEqual(events, [
+      { event: 'decision_skip', reason: 'context_limit' },
+      { event: 'decision_skip', reason: 'context_limit' },
+    ]);
+    const controller = new AbortController();
+    controller.abort();
+    await assert.rejects(client.evaluate(requestOfSize(128001), { signal: controller.signal }), {
+      name: 'AbortError',
+    });
+    assert.deepEqual(await client.evaluate(requestOfSize(128000)), answers);
+    assert.equal(calls, 1, 'A skipped review does not consume the one-request budget');
+    assert.equal(await client.evaluate({ state: {}, questions }), null);
+    assert.equal(calls, 1, 'The configured request budget remains enforced');
+    assert.doesNotMatch(JSON.stringify(events), /xxxxxxxx/);
+  } finally {
+    await client.close();
+  }
+});
+
+test('decision diagnostics retain charged OpenRouter usage even when answers fail validation', async () => {
+  for (const valid of [true, false]) {
+    const events = [];
+    const client = await createDecisionClient({
+      config: { type: 'openrouter', maxRequests: 1 },
+      apiKey: 'PRIVATE_KEY',
+      onDiagnostic: (event, fields) => events.push({ event, ...fields }),
+      fetchImpl: async () =>
+        Response.json({
+          answers: valid ? answers : {},
+          usage: {
+            input_tokens: 357,
+            output_tokens: 38,
+            cost: 0.000014994,
+            secret: 'PRIVATE_USAGE',
+          },
+          provider: 'PRIVATE_PROVIDER_TEXT',
+        }),
+    });
+    assert.deepEqual(
+      await client.evaluate({ state: 'PRIVATE_STATE', questions }),
+      valid ? answers : null,
+    );
+    const requests = events.filter(e => e.event === 'decision_request');
+    assert.equal(requests.length, 2);
+    assert.equal(requests[0].phase, 'start');
+    assert.equal(requests[1].phase, valid ? 'complete' : 'failed');
+    for (const e of requests) {
+      assert.equal(e.request, 1);
+      assert.equal(e.model, 'typesafe/jev-1.13');
+      assert.equal(e.provider, 'openrouter');
+      assert.equal(e.modelRole, 'decision');
+    }
+    assert.deepEqual(requests[1].usage, {
+      inputTokens: 357,
+      outputTokens: 38,
+      costUsd: 0.000014994,
+      inputTokenScope: 'total',
+    });
+    assert.ok(!JSON.stringify(events).includes('PRIVATE_'));
+    assert.equal(
+      await client.evaluate({ state: 'new', questions }),
+      null,
+      'independent decision budget stays bounded',
+    );
+    await client.close();
+  }
+});
+
+test('native decision usage remains unknown and aborting during pacing cannot terminate the prior request twice', async () => {
+  const events = [];
+  const client = await createDecisionClient({
+    config: { ...compatible, minIntervalMs: 1000 },
+    onDiagnostic: (event, fields) => events.push({ event, ...fields }),
+    fetchImpl: async () => Response.json({ answers, usage: { input_tokens: 4, cost: 10 } }),
+  });
+  await client.evaluate({ state: 'first', questions });
+  const abort = new AbortController();
+  const second = client.evaluate({ state: 'second', questions }, { signal: abort.signal });
+  abort.abort();
+  await assert.rejects(second, { name: 'AbortError' });
+  const requests = events.filter(e => e.event === 'decision_request');
+  assert.deepEqual(
+    requests.map(e => e.phase),
+    ['start', 'complete'],
+  );
+  assert.equal(requests[1].usage, undefined);
+  await client.close();
+});
+
 test('decision config preserves optional setup and pins named providers and dedicated secrets', () => {
   assert.equal(parseAgentConfig(raw(undefined)).decision, undefined);
   assert.equal(parseAgentConfig(raw({ type: 'typesafe' })).decision.model, 'jev-latest');
@@ -113,6 +225,7 @@ for (const type of ['openrouter', 'typesafe', 'cloudflare', 'system-one', 'opena
         return Response.json({ answers, secret: 'NOT_FOR_PROMPTS' });
       },
     });
+    assert.equal(client.semanticScope, true);
     assert.deepEqual(await client.evaluate({ state: { text: 'Hello' }, questions }), answers);
     assert.equal(calls, 1);
     await client.close();
@@ -162,6 +275,88 @@ test('decision budget and failure fallback stop further paid calls and sanitize 
     assert.equal(calls, 1);
     assert.equal(messages.length, 1);
     assert.doesNotMatch(messages.join(''), /CREDENTIAL_SECRET/);
+  }
+});
+
+test('continuous companion decisions support an explicit unlimited budget beyond 500 calls', async () => {
+  let clock = 0;
+  let calls = 0;
+  const diagnostics = [];
+  const config = parseAgentConfig(raw({ ...compatible, maxRequests: 0 })).decision;
+  const client = await createDecisionClient({
+    config,
+    now: () => clock,
+    onDiagnostic: (event, fields) => diagnostics.push({ event, ...fields }),
+    fetchImpl: async () => {
+      calls++;
+      return Response.json({ answers });
+    },
+  });
+  try {
+    for (let i = 0; i < 502; i++) {
+      assert.deepEqual(await client.evaluate({ state: { i }, questions }), answers);
+      clock += 1000;
+    }
+    assert.equal(calls, 502);
+    assert.equal(client.available, true);
+    assert.equal(diagnostics.filter(event => event.phase === 'start').at(-1).limit, 0);
+    assert.ok(!diagnostics.some(event => event.reason === 'budget_exhausted'));
+  } finally {
+    await client.close();
+  }
+});
+
+test('unlimited decisions retain bounded rejection history and recover after transient failure', async () => {
+  let clock = 0;
+  let calls = 0;
+  let status = 422;
+  const client = await createDecisionClient({
+    config: { ...compatible, maxRequests: 0 },
+    now: () => clock,
+    fetchImpl: async () => {
+      calls++;
+      return status ? new Response(null, { status }) : Response.json({ answers });
+    },
+  });
+  try {
+    for (let i = 0; i < 257; i++) {
+      assert.equal(await client.evaluate({ state: { i }, questions }), null);
+      clock += 1000;
+    }
+    assert.equal(await client.evaluate({ state: { i: 256 }, questions }), null);
+    assert.equal(calls, 257, 'recent malformed input stays suppressed');
+    status = 503;
+    assert.equal(await client.evaluate({ state: { i: 0 }, questions }), null);
+    assert.equal(calls, 258, 'old rejected hashes are evicted after 256 entries');
+    assert.equal(client.available, false, 'transient failure enters cooldown');
+    clock += 31000;
+    status = 0;
+    assert.deepEqual(await client.evaluate({ state: { i: 999 }, questions }), answers);
+    assert.equal(client.available, true);
+  } finally {
+    await client.close();
+  }
+});
+
+test('unlimited decision budget does not bypass credential suspension or finite defaults', async () => {
+  assert.equal(parseAgentConfig(raw({ type: 'openrouter' })).decision.maxRequests, 500);
+  for (const invalid of [-1, 0.5, 100001])
+    assert.throws(() => parseAgentConfig(raw({ ...compatible, maxRequests: invalid })));
+  let calls = 0;
+  const client = await createDecisionClient({
+    config: { ...compatible, maxRequests: 0 },
+    fetchImpl: async () => {
+      calls++;
+      return new Response(null, { status: 401 });
+    },
+  });
+  try {
+    assert.equal(await client.evaluate({ state: {}, questions }), null);
+    assert.equal(await client.evaluate({ state: { next: true }, questions }), null);
+    assert.equal(client.available, false);
+    assert.equal(calls, 1);
+  } finally {
+    await client.close();
   }
 });
 
@@ -217,7 +412,7 @@ test('custom local adapter shares the typed contract and receives no game contex
   );
 });
 
-test('invalid question sets and oversized input are rejected before any provider request', async () => {
+test('invalid question sets are rejected and oversized input skips before any provider request', async () => {
   let calls = 0;
   const client = await createDecisionClient({
     config: compatible,
@@ -227,7 +422,7 @@ test('invalid question sets and oversized input are rejected before any provider
     },
   });
   await assert.rejects(client.evaluate({ state: {}, questions: {} }), /questions/);
-  await assert.rejects(client.evaluate({ state: { text: 'x'.repeat(128001) }, questions }), /size/);
+  assert.equal(await client.evaluate({ state: { text: 'x'.repeat(128001) }, questions }), null);
   assert.equal(calls, 0);
 });
 

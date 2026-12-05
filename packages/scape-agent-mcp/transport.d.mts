@@ -19,21 +19,27 @@ export class ScapeAgent {
         availability?: { phase: string; lastSeen: number | null };
       }
   >;
-  enter(): Promise<Observation>;
+  enter(context?: import('./runtime.mjs').AgentRequestContext): Promise<Observation>;
   observe(): Promise<Observation>;
-  speak(text: string, id?: string): Promise<{ ok: true }>;
+  speak(
+    text: string,
+    id?: string,
+    context?: import('./runtime.mjs').AgentRequestContext,
+  ): Promise<{ ok: true }>;
   moveTo(
     x: number,
     y: number,
     floor?: 0 | 1,
     id?: string,
     avoidObjects?: boolean,
+    context?: import('./runtime.mjs').AgentRequestContext,
   ): Promise<{ operationId: string }>;
   stop(id?: string): Promise<{ ok: true }>;
   action(
     action: string,
     body?: Record<string, unknown>,
     id?: string,
+    context?: import('./runtime.mjs').AgentRequestContext,
   ): Promise<Record<string, unknown>>;
   avatar(
     body: Record<string, unknown>,

@@ -6,6 +6,7 @@ import { decisionSchema, normalizeDecision } from './decision-config.mjs';
 import { validateEndpoint } from './runner-config.mjs';
 import { providerJSON, providerFailure, providerFailureMessage } from './provider-http.mjs';
 import { loadOwnerModule } from './policy-loader.mjs';
+import { readDecisionUsage } from './model-usage.mjs';
 
 const choice = z
   .object({
@@ -129,7 +130,7 @@ function outputSchema(questions) {
 
 function httpAdapter(config, apiKey, fetchImpl) {
   return {
-    async evaluate(request, { signal }) {
+    async evaluate(request, { signal, onUsage }) {
       let url = config.baseUrl,
         body = { model: config.model, ...request };
       if (config.type === 'cloudflare')
@@ -169,6 +170,7 @@ function httpAdapter(config, apiKey, fetchImpl) {
         },
         body: JSON.stringify(body),
       });
+      onUsage?.(readDecisionUsage(config.type, payload));
       if (config.type === 'cloudflare') {
         if (payload.success === false) throw providerFailure('provider_error');
         return payload.result ?? payload;
@@ -211,7 +213,12 @@ export async function createDecisionClient({
   const config = normalizeDecision(parsed.data, validateEndpoint);
   const diagnostic = (event, fields) => {
     try {
-      onDiagnostic(event, fields);
+      onDiagnostic(
+        event,
+        event === 'decision_request'
+          ? { model: config.model, provider: config.type, modelRole: 'decision', ...fields }
+          : fields,
+      );
     } catch {}
   };
   if (config.apiKeyEnv && !apiKey)
@@ -231,8 +238,9 @@ export async function createDecisionClient({
     }
   } else adapter = httpAdapter(config, apiKey, fetchImpl);
   const shutdown = new AbortController();
-  // At most maxRequests hashes; never retain rejected world text or reply drafts.
+  // Bounded even for continuous hosted runs; never retain rejected text or drafts.
   const rejectedInputs = new Set();
+  const rejectionLimit = 256;
   let pendingAdapter;
   let retryAt = 0,
     failures = 0,
@@ -242,6 +250,7 @@ export async function createDecisionClient({
     unavailable = false,
     active = false;
   return {
+    semanticScope: true,
     get available() {
       return !unavailable && !shutdown.signal.aborted && !pendingAdapter && now() >= retryAt;
     },
@@ -260,7 +269,7 @@ export async function createDecisionClient({
         });
         return null;
       }
-      if (calls >= config.maxRequests) {
+      if (config.maxRequests > 0 && calls >= config.maxRequests) {
         unavailable = true;
         diagnostic('decision_skip', {
           reason: 'budget_exhausted',
@@ -284,14 +293,20 @@ export async function createDecisionClient({
         throw new Error('Invalid typed decision questions.');
       const input = { state: request.state, questions: checked.data };
       const serialized = JSON.stringify(input);
-      if (serialized.length > 128000) throw new Error('Decision state exceeds the size limit.');
+      if (serialized.length > 128000) {
+        // A valid world can exceed this provider's context budget. Preserve its
+        // evidence and let the caller use its independent reviewer, just as for
+        // an unavailable provider. Do not charge a request or suspend the client.
+        diagnostic('decision_skip', { reason: 'context_limit' });
+        return null;
+      }
       const fingerprint = createHash('sha256').update(serialized).digest('hex');
       if (rejectedInputs.has(fingerprint)) {
         diagnostic('decision_skip', { reason: 'rejected_input' });
         return null;
       }
       const purpose = input.state?.kind === 'private_reply_check' ? 'reply_review' : 'decision';
-      let started;
+      let started, usage;
       active = true;
       try {
         onState('thinking');
@@ -321,7 +336,16 @@ export async function createDecisionClient({
           });
           const operation = Promise.resolve().then(() => {
             bounded.throwIfAborted();
-            return adapter.evaluate(structuredClone(input), { signal: bounded });
+            return adapter.evaluate(structuredClone(input), {
+              signal: bounded,
+              ...(config.type === 'custom'
+                ? {}
+                : {
+                    onUsage: value => {
+                      usage = value;
+                    },
+                  }),
+            });
           });
           pendingAdapter = operation;
           const settled = () => {
@@ -342,6 +366,7 @@ export async function createDecisionClient({
               request: calls,
               purpose,
               durationMs: Math.max(0, now() - started),
+              usage,
             });
             return answers;
           } catch {
@@ -352,7 +377,14 @@ export async function createDecisionClient({
         }
       } catch (error) {
         if (signal?.aborted) {
-          diagnostic('decision_request', { phase: 'cancelled', request: calls, purpose });
+          if (started !== undefined)
+            diagnostic('decision_request', {
+              phase: 'cancelled',
+              request: calls,
+              purpose,
+              usage,
+              durationMs: Math.max(0, now() - started),
+            });
           signal.throwIfAborted();
         }
         const status = error?.status;
@@ -374,7 +406,7 @@ export async function createDecisionClient({
           status === 429 ||
           (status >= 500 && status <= 599) ||
           (!status && (!error?.reason || error.reason === 'provider_error'));
-        const budgetExhausted = calls >= config.maxRequests;
+        const budgetExhausted = config.maxRequests > 0 && calls >= config.maxRequests;
         unavailable = suspend || budgetExhausted;
         let retryMs;
         if (!unavailable) {
@@ -389,6 +421,8 @@ export async function createDecisionClient({
           } else {
             failures = 0;
             rejectedInputs.add(fingerprint);
+            if (rejectedInputs.size > rejectionLimit)
+              rejectedInputs.delete(rejectedInputs.values().next().value);
           }
         }
         onStatus(
@@ -403,6 +437,7 @@ export async function createDecisionClient({
           request: calls,
           purpose,
           durationMs: started === undefined ? 0 : Math.max(0, now() - started),
+          usage,
           reason:
             error?.name === 'TimeoutError'
               ? 'request_timeout'

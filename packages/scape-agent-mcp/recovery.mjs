@@ -21,6 +21,8 @@ const operations = new Set([
   'avatar-catalog',
   'world-status',
   'world-work',
+  'travel',
+  'travel-worlds',
 ]);
 const reasons = {
   request_timeout: 'Scape request timed out after 10s.',
@@ -39,8 +41,10 @@ const reasons = {
   world_stopped: 'The backend connection to the world stopped.',
 };
 const codes = {
+  world_changed: 'Entering the requested world.',
   connection_lost: 'The connection to Scape was interrupted.',
   session_ended: 'The server-side presence session ended.',
+  session_retiring: 'The previous Scape session is closing.',
   not_connected: 'The agent is not connected to the world.',
   unavailable: 'Scape service is temporarily unavailable.',
   rate_limited: 'Scape is temporarily limiting requests.',
@@ -77,6 +81,7 @@ export function networkFailureReason(error) {
 }
 
 export function connectionRetryMessage(error, milliseconds, now = new Date()) {
+  if (error?.code === 'world_changed') return `${now.toISOString()} Entering the requested world.`;
   const details = connectionDetails(error);
   const status =
     Number.isInteger(error?.status) && error.status >= 400 && error.status <= 599
@@ -100,7 +105,11 @@ export function connectionRetryMessage(error, milliseconds, now = new Date()) {
         : status >= 500
           ? 'Scape service is temporarily unavailable.'
           : 'The Scape request failed.');
-  return `${now.toISOString()} Scape connection interrupted [${fields.join(' · ')}] · ${description} Retrying in ${milliseconds / 1000}s.`;
+  const event =
+    code === 'session_retiring'
+      ? 'Scape session transition pending'
+      : 'Scape connection interrupted';
+  return `${now.toISOString()} ${event} [${fields.join(' · ')}] · ${description} Retrying in ${milliseconds / 1000}s.`;
 }
 
 /** Access decisions always win over transient transport/session failures. */
@@ -113,7 +122,13 @@ export function connectionFailure(error) {
   )
     return false;
   return (
-    ['connection_lost', 'session_ended', 'not_connected'].includes(error?.code) ||
+    [
+      'connection_lost',
+      'session_ended',
+      'session_retiring',
+      'not_connected',
+      'world_changed',
+    ].includes(error?.code) ||
     [408, 429].includes(error?.status) ||
     (error?.status >= 500 && error.status <= 599)
   );
@@ -143,7 +158,7 @@ export async function recoverConnection({
       if (!connectionFailure(error)) throw error;
       // Rapid connect/disconnect cycles must back off too.
       if (connectedAt && Date.now() - connectedAt >= 30000) attempt = 0;
-      const milliseconds = recoveryDelay(attempt++);
+      const milliseconds = error.code === 'world_changed' ? 0 : recoveryDelay(attempt++);
       onRetry(milliseconds, error);
       await wait(milliseconds, undefined, { signal });
     }

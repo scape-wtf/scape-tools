@@ -246,3 +246,19 @@ test('build layouts respect the signed observation window and its unowned cells'
   assert.throws(() => compile(-32, 80), /occupied/);
   assert.throws(() => compile(31, 80), /fit inside/);
 });
+
+test('BUG-590: ordered pursuit controls compile only observed players and action-specific fields', () => {
+  const steps = [{ action: 'stop' }, { action: 'follow', target: 'p' }];
+  assert.deepEqual(compileTask(steps, state), steps);
+  for (const step of [
+    { action: 'follow', target: 'unknown' },
+    { action: 'follow', target: 'piano' },
+    { action: 'follow' },
+    { action: 'follow', target: 'p', repeat: 2 },
+    { action: 'follow', target: 'p', choice: 'a'.repeat(64) },
+    { action: 'stop', target: 'p' },
+    { action: 'stop', repeat: 2 },
+    { action: 'stop', confirmed: true },
+  ])
+    assert.throws(() => compileTask([step], state), { code: 'invalid_target' });
+});

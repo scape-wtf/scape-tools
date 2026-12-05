@@ -23,6 +23,20 @@ export async function initAgentProject(destination, options = {}) {
     throw new Error(`Choose a provider: ${Object.keys(providerPresets).join(', ')}.`);
   if (choices.baseUrl && choices.provider !== 'openai-compatible')
     throw new Error('--base-url is for openai-compatible providers.');
+  const models = {};
+  for (const role of ['planning', 'review']) {
+    const value = choices[role + 'Model'];
+    if (value === undefined) continue;
+    if (
+      typeof value !== 'string' ||
+      !value ||
+      value.length > 200 ||
+      value.trim() !== value ||
+      /[\p{Cc}\p{Cf}]/u.test(value)
+    )
+      throw new Error('Use a valid optional planning/review model ID.');
+    models[role] = value;
+  }
   const provider = choices.provider || 'openai-compatible';
   const defaults = providerPresets[provider];
   const output = path.resolve(destination),
@@ -86,6 +100,7 @@ export async function initAgentProject(destination, options = {}) {
       ...(provider === 'openai-compatible' ? { baseUrl: choices.baseUrl || '' } : {}),
       apiKeyEnv: defaults.apiKeyEnv,
     },
+    ...(Object.keys(models).length ? { models } : {}),
     logging: { level: 'standard', traceReplies: false },
     limits: {
       turnTimeoutMs: 60000,
@@ -93,7 +108,7 @@ export async function initAgentProject(destination, options = {}) {
       maxOutputTokens: 2048,
       historyTurns: 4,
       maxModelCalls: 0,
-      minTurnIntervalMs: 5000,
+      minTurnIntervalMs: 1000,
     },
   };
   const dependencies =

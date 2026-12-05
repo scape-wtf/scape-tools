@@ -162,6 +162,7 @@ test('boarding selects a unique observed start on this floor and leaves qualifie
     y: 4,
     emoji: '🎹',
     pianoNote: ['G4', 'E4', 'C4'][i],
+    conveyorComponentComplete: true,
     conveyorEmoji: '⬅️',
   }));
   const msg =
@@ -205,6 +206,74 @@ test('a requested overlay survives fallback to ordinary placement or same-group 
     ...v,
     instruction: 'Do not put the pressure pad on a downward conveyor.',
   });
+});
+
+test('BUG-586: literal conveyor scores follow physical travel order, not placement array or screen order', async () => {
+  const { validateRequestedBelts } = await import('./verified-skills.mjs');
+  const instruction =
+    'Make a rideable three-note instrument. Starting at its east end I want C4 then E4 then G4 as the belt takes me west.';
+  for (const [belt, dx, dy] of [
+    ['⬅️', -1, 0],
+    ['➡️', 1, 0],
+    ['⬆️', 0, -1],
+    ['⬇️', 0, 1],
+  ]) {
+    const cells = ['C', 'E', 'G'].map((pitch, i) => ({
+      x: 8 + dx * i,
+      y: 8 + dy * i,
+      emoji: '🎹',
+      conveyorEmoji: belt,
+      values: { pitch, range: '4' },
+    }));
+    const view = {
+      instruction:
+        belt === '⬅️' ? instruction : 'Build a conveyor playing C4, E4 and G4 in that order.',
+      palette: [],
+    };
+    const check = items => validateRequestedBelts([{ op: 'place', items }], view, true);
+    const reversedNotes = cells.map((cell, i) => ({ ...cell, values: cells[2 - i].values }));
+    assert.throws(() => check(reversedNotes), /C4.*E4.*G4/, belt);
+    check([...cells].reverse());
+    assert.throws(() => check(cells.slice(0, 2)), /C4.*E4.*G4/, 'omitted note');
+    assert.throws(
+      () => check(cells.map((c, i) => (i === 1 ? { ...c, x: c.x + 10 } : c))),
+      /C4.*E4.*G4/,
+      'disconnected keys',
+    );
+  }
+});
+
+test('literal conveyor score validation preserves repeated notes and defers ambiguous scores', async () => {
+  const { validateRequestedBelts } = await import('./verified-skills.mjs');
+  const cells = ['C', 'C', 'E'].map((pitch, i) => ({
+    x: 3 - i,
+    y: 3,
+    emoji: '🎹',
+    conveyorEmoji: '⬅️',
+    values: { pitch, range: '4' },
+  }));
+  const instruction = 'Build a conveyor playing C4 then C4 then E4.';
+  const check = (text, items = cells, complete = true) =>
+    validateRequestedBelts([{ op: 'place', items }], { instruction: text, palette: [] }, complete);
+  check(instruction);
+  check(instruction, cells.slice(0, 1), false);
+  check(instruction, [
+    { ...cells[0], x: 1, y: 1, conveyorEmoji: '➡️' },
+    { x: 2, y: 1, emoji: '⬇️' },
+    { ...cells[1], x: 2, y: 2, conveyorEmoji: '⬅️' },
+    { ...cells[2], x: 1, y: 2, conveyorEmoji: '⬅️' },
+  ]);
+  for (const text of [
+    'If there is room, build a conveyor playing C4 then E4 then G4.',
+    'Do not build a conveyor playing C4 then E4 then G4.',
+    'They said “build a conveyor playing C4 then E4 then G4.”',
+    "They said 'build a conveyor playing C4 then E4 then G4.'",
+    'Build a conveyor playing C4 then E4 then G4 only when the area is empty.',
+    'Build a conveyor playing C4 then E4, rest, then G4.',
+    'Build two tracks: C4 then E4 and G4 then A4.',
+    'Build one conveyor playing C4 then E4 and another playing G4 then A4.',
+  ])
+    check(text, cells.slice(0, 1));
 });
 
 test('directional overlays belong to requested placements, including two differently belted pads', async () => {
@@ -610,7 +679,14 @@ test('an automatic musical path has one observed entrance, a consistent travel d
   const { observedPianoPath, pianoPathSteps } = await import('./verified-skills.mjs');
   const scene = {
     floor: 0,
-    objects: [2, 3, 4].map((x, i) => ({ id: 'p' + i, x, y: 1, emoji: '🎹', conveyorEmoji: '⬅️' })),
+    objects: [2, 3, 4].map((x, i) => ({
+      id: 'p' + i,
+      x,
+      y: 1,
+      emoji: '🎹',
+      conveyorEmoji: '⬅️',
+      conveyorComponentComplete: true,
+    })),
     grid: { width: 9, height: 9 },
   };
   const route = observedPianoPath({ scene }, true);
@@ -686,4 +762,277 @@ test('exact decoration placement resolves only a single ordinary item with a kno
     'If the sun is out, place one rose two cells north of me.',
   ])
     assert.equal(resolve(instruction), undefined, instruction);
+});
+
+test('BUG635 fixed conveyor routes require inspected boarding and landing in all directions', () => {
+  for (const [emoji, dx, dy] of [
+    ['➡️', 1, 0],
+    ['⬇️', 0, 1],
+    ['⬅️', -1, 0],
+    ['⬆️', 0, -1],
+  ]) {
+    const v = {
+      area: { minX: 0, minY: 0, maxX: 8, maxY: 8 },
+      bounds: { minX: 0, minY: 0, maxX: 8, maxY: 8 },
+      items: [],
+      palette: [
+        piano,
+        {
+          ...belt,
+          emoji,
+          type: {
+            '➡️': 'scape.conveyor-right',
+            '⬇️': 'scape.conveyor-down',
+            '⬅️': 'scape.conveyor-left',
+            '⬆️': 'scape.conveyor-up',
+          }[emoji],
+        },
+      ],
+    };
+    const args = { x: 4, y: 4, surface: '🎹', belt: emoji, length: 3, notes: ['C4', 'E4', 'C4'] };
+    const build = (input = args, state = v) => compileSkill('build_conveyor_route', input, state);
+    const edge = { ...args, x: 4 + dx * 2, y: 4 + dy * 2 };
+    assert.throws(
+      () => build(edge),
+      error =>
+        error.code === 'invalid_edit' && /landing.*bounds|bounds.*landing/i.test(error.message),
+    );
+    for (const role of ['boarding', 'landing']) {
+      const distance = role === 'boarding' ? -1 : 3;
+      const point = { x: 4 + dx * distance, y: 4 + dy * distance, emoji: '🧱' };
+      assert.throws(() => build(args, { ...v, items: [point] }), new RegExp(role));
+      assert.throws(() => build(args, { ...v, reservedCells: [point] }), new RegExp(role));
+      assert.throws(() => build(args, { ...v, occupiedCells: [point] }), new RegExp(role));
+    }
+    assert.throws(
+      () => build(edge, { ...v, area: { minX: -10, minY: -10, maxX: 20, maxY: 20 } }),
+      /world bounds/,
+    );
+    const firstEdge = { ...args, x: dx > 0 ? 0 : dx < 0 ? 8 : 4, y: dy > 0 ? 0 : dy < 0 ? 8 : 4 };
+    assert.throws(() => build(firstEdge), /boarding.*bounds/);
+    const description = skillTools(v).find(t => t.name === 'build_conveyor_route').description;
+    assert.match(description, /Preserve requested length/);
+    assert.match(description, /folded.*1–127/);
+    const actual = build()[0].items;
+    assert.deepEqual(
+      actual.map(p => [p.x, p.y, p.values.pitch + p.values.range, p.conveyorEmoji]),
+      args.notes.map((note, i) => [4 + dx * i, 4 + dy * i, note, emoji]),
+    );
+    assert.deepEqual(args, {
+      x: 4,
+      y: 4,
+      surface: '🎹',
+      belt: emoji,
+      length: 3,
+      notes: ['C4', 'E4', 'C4'],
+    });
+  }
+});
+
+test('BUG635 eastward world-edge proposal fails before returning operations and same-length correction preserves the score', () => {
+  const v = {
+    ...view,
+    area: { minX: 40, minY: 25, maxX: 63, maxY: 39 },
+    bounds: { minX: 0, minY: 0, maxX: 63, maxY: 39 },
+    items: [],
+    palette: [piano, { ...belt, emoji: '➡️', type: 'scape.conveyor-right' }],
+  };
+  const args = {
+    x: 45,
+    y: 33,
+    belt: '➡️',
+    surface: '🎹',
+    length: 19,
+    notes: Array.from({ length: 19 }, (_, i) => ['C4', 'G4', 'E4'][i % 3]),
+  };
+  assert.throws(
+    () => compileSkill('build_conveyor_route', args, v),
+    error => {
+      assert.equal(error.code, 'invalid_edit');
+      assert.match(error.message, /64,33/);
+      assert.match(error.message, /bounds/);
+      assert.match(error.message, /length|19/);
+      return true;
+    },
+  );
+  const corrected = compileSkill('build_conveyor_route', { ...args, x: 44 }, v)[0].items;
+  assert.equal(corrected.length, args.length);
+  assert.deepEqual(
+    corrected.map(p => p.values.pitch + p.values.range),
+    args.notes,
+  );
+  assert.deepEqual(
+    corrected.map(p => p.x),
+    Array.from({ length: 19 }, (_, i) => 44 + i),
+  );
+});
+
+const foldedDirections = [
+  ['➡️', 1, 0, 'right'],
+  ['⬇️', 0, 1, 'down'],
+  ['⬅️', -1, 0, 'left'],
+  ['⬆️', 0, -1, 'up'],
+];
+function foldedView() {
+  return {
+    floor: 0,
+    area: { minX: 0, minY: 0, maxX: 40, maxY: 40 },
+    bounds: { minX: 0, minY: 0, maxX: 40, maxY: 40 },
+    items: [],
+    chatPositions: { speaker: { x: 0, y: 0, floor: 0 } },
+    palette: [
+      { ...piano, walkable: true, configuration: { pitch: 'C', range: '4' } },
+      ...foldedDirections.map(([emoji, x, y, name]) => ({
+        emoji,
+        type: 'scape.conveyor-' + name,
+        version: 1,
+        conveyorRole: 'belt',
+        walkable: true,
+        rideMotion: { push: { x, y }, travel: null },
+      })),
+    ],
+  };
+}
+test('folded route supports every orientation and turn while preserving exact note travel order', () => {
+  for (const [belt, dx, dy] of foldedDirections)
+    for (const turn of ['left', 'right'])
+      for (const length of [1, 4, 5, 8, 9, 64, 127]) {
+        const v = foldedView();
+        const notes = Array.from({ length }, (_, i) => ['G4', 'C4', 'F#3'][i % 3]);
+        const args = {
+          shape: 'folded',
+          span: 4,
+          turn,
+          x: 20,
+          y: 20,
+          belt,
+          surface: '🎹',
+          length,
+          notes,
+        };
+        // Long orientations need room for all rows; the world is deliberately larger than an inspection window in this pure compiler fixture.
+        v.area = v.bounds = { minX: -30, minY: -30, maxX: 60, maxY: 60 };
+        const result = compileSkill('build_conveyor_route', args, v)[0].items;
+        assert.equal(result.length, length);
+        assert.equal(new Set(result.map(p => p.x + ',' + p.y)).size, length);
+        assert.deepEqual(
+          result.map(p => p.values.pitch + p.values.range),
+          notes,
+        );
+        const side = turn === 'right' ? [-dy, dx] : [dy, -dx];
+        const expectedPoint = i => {
+          const row = Math.floor(i / 4),
+            col = i % 4;
+          const along = row % 2 ? 3 - col : col;
+          return { x: 20 + along * dx + row * side[0], y: 20 + along * dy + row * side[1] };
+        };
+        for (let i = 0; i < length; i++) {
+          assert.deepEqual({ x: result[i].x, y: result[i].y }, expectedPoint(i));
+          const next = expectedPoint(i + 1);
+          const direction = foldedDirections.find(([emoji]) => emoji === result[i].conveyorEmoji);
+          assert.deepEqual([next.x - result[i].x, next.y - result[i].y], direction.slice(1, 3));
+        }
+      }
+});
+test('folded64-note compiler output passes actual complete ride projection', async () => {
+  const { validateRideExperience } = await import('./ride-experience.mjs');
+  const v = foldedView();
+  v.area = v.bounds = { minX: 0, minY: 0, maxX: 20, maxY: 20 };
+  v.chatPositions = { speaker: { x: 0, y: 2, floor: 0 } };
+  const args = {
+    shape: 'folded',
+    span: 12,
+    x: 2,
+    y: 2,
+    belt: '➡️',
+    surface: '🎹',
+    length: 64,
+    notes: Array.from({ length: 64 }, (_, i) => ['C4', 'E4', 'G4', 'C5'][i % 4]),
+  };
+  const operations = compileSkill('build_conveyor_route', args, v);
+  const ride = validateRideExperience(v, operations, {
+    boarding: { x: 2, y: 2 },
+    approach: { x: 1, y: 2 },
+  });
+  assert.equal(ride.after.distance, 64);
+  assert.equal(ride.after.path.length, 65);
+  assert.deepEqual(
+    ride.after.path.slice(0, 64),
+    operations[0].items.map(({ x, y }) => ({ x, y })),
+  );
+});
+test('folded route admission preserves footprint and installed-pair constraints', () => {
+  const v = foldedView();
+  const args = {
+    shape: 'folded',
+    span: 4,
+    x: 5,
+    y: 5,
+    belt: '➡️',
+    surface: '🎹',
+    length: 9,
+    notes: Array(9).fill('C4'),
+  };
+  const build = (a = args, state = v) => compileSkill('build_conveyor_route', a, state);
+  const route = build()[0].items;
+  const landing = { x: 6, y: 7 };
+  for (const point of [{ x: 4, y: 5 }, ...route, landing])
+    for (const field of ['items', 'occupiedCells', 'reservedCells'])
+      assert.throws(() => build(args, { ...v, [field]: [{ ...point, emoji: '🧱' }] }), {
+        code: 'invalid_edit',
+      });
+  for (const absent of ['➡️', '⬇️', '⬅️'])
+    assert.throws(
+      () => build(args, { ...v, palette: v.palette.filter(p => p.emoji !== absent) }),
+      /installed/,
+    );
+  for (const span of [undefined, 1, 20, 2.5]) assert.throws(() => build({ ...args, span }), /span/);
+  for (const invalid of [
+    { shape: 'loop' },
+    { turn: 'around' },
+    { length: 128, notes: Array(128).fill('C4') },
+    { shape: 'straight' },
+    { notes: ['C4'] },
+  ])
+    assert.throws(() => build({ ...args, ...invalid }), { code: 'invalid_edit' });
+  assert.throws(
+    () => build(args, { ...v, area: { minX: 5, minY: 5, maxX: 8, maxY: 7 } }),
+    /boarding.*bounds/,
+  );
+  const { x, y, ...automatic } = args;
+  const automaticPlan = build(automatic)[0].items;
+  assert.equal(automaticPlan.length, args.length);
+  assert.deepEqual(
+    automaticPlan.map(p => p.values.pitch + p.values.range),
+    args.notes,
+  );
+  assert.deepEqual(build({ ...args, turn: undefined }), build({ ...args, turn: 'right' }));
+});
+
+test('folded composite route fits the authority atomic record quota without truncating 128 notes', () => {
+  const v = foldedView();
+  const args = {
+    shape: 'folded',
+    span: 12,
+    x: 2,
+    y: 2,
+    belt: '➡️',
+    surface: '🎹',
+    length: 127,
+    notes: Array(127).fill('C4'),
+  };
+  const tool = skillTools(v).find(t => t.name === 'build_conveyor_route');
+  assert.equal(tool.inputSchema.properties.length.maximum, 127);
+  assert.equal(tool.inputSchema.properties.notes.maxItems, 127);
+  assert.equal(compileSkill('build_conveyor_route', args, v)[0].items.length, 127);
+  assert.throws(
+    () =>
+      compileSkill(
+        'build_conveyor_route',
+        { ...args, length: 128, notes: Array(128).fill('C4') },
+        v,
+      ),
+    /127.*general editor/,
+  );
+  assert.equal(args.length, 127);
 });

@@ -36,6 +36,8 @@ export interface AgentSceneObject {
   radioConfigured?: boolean;
   /** Direction of a conveyor object. */
   conveyorEmoji?: '➡️' | '⬇️' | '⬅️' | '⬆️';
+  /** Ephemeral authority proof: this snapshot includes the entire connected belt component and endpoint occupancy. */
+  conveyorComponentComplete?: true;
   /** Piano note label, when exposed by the room catalog. */
   pianoNote?: string;
   /** Public piano sound identifier. */
@@ -94,6 +96,13 @@ export type AgentGizmoActivity = AgentPosition & {
   );
 /** Snapshot delivered by the external agent gateway. */
 export interface AgentObservation {
+  /** Private runner coordination metadata. Saved note text is fetched separately. */
+  ownerNotes?: {
+    enabled: boolean;
+    generation: number;
+    allowed: boolean;
+    owner?: { player: string; key: string };
+  };
   /** Short-lived public interactions on the observer’s current floor. */
   gizmoActivity?: AgentGizmoActivity[];
   /** The world owner assigned work to this agent. */
@@ -113,6 +122,10 @@ export interface AgentObservation {
       name: string;
       text: string;
       textRevision: number;
+      /** Authority-issued text occurrence, valid only with speechOccurrences support. */
+      speechOccurrence?: string;
+      /** Authority-issued participant visit; a new visit retires prior drafts. */
+      speechVisit?: string;
       /** Stable delivery ID for a message explicitly sent to this agent visit. */
       directedMessage?: string;
       editRequest?: string;
@@ -133,7 +146,16 @@ export interface AgentObservation {
   blocked: Array<{ x: number; y: number }>;
   movement: AgentMovement | null;
   scene?: AgentScene;
-  roster?: Array<AgentPosition & { id: string; name: string; encounterKey?: string }>;
+  roster?: Array<
+    AgentPosition & {
+      id: string;
+      name: string;
+      encounterKey?: string;
+      /** Opaque speech identity only; distant text is not included. */
+      speechVisit?: string;
+      speechOccurrence?: string;
+    }
+  >;
   interacting?: boolean;
   pursuit?: AgentPursuit | null;
   appearance?: {
@@ -145,6 +167,9 @@ export interface AgentObservation {
   };
   limits: {
     agentActivity?: boolean;
+    speechOccurrences?: 1;
+    requestContext?: 1;
+    ownerNotes?: 1;
     radius: number;
     heartbeatMs: number;
     idleTimeoutMs: number;

@@ -32,8 +32,13 @@ export class AgentBridge {
     const epoch = this.#epoch;
     this.#queued++;
     const result = this.#tail.then(async () => {
-      if (this.#closed || epoch !== this.#epoch || signal?.aborted)
+      if (this.#closed || signal?.aborted)
         throw new Error('This action was cancelled before dispatch.');
+      // A watcher detaches before queued work drains. Preserve its typed cause
+      // so a network loss cannot become a fatal, unclassified cancellation.
+      // Explicit stop/leave has no failure; access failures remain nonretryable.
+      if (epoch !== this.#epoch)
+        throw this.#failure ?? new Error('This action was cancelled before dispatch.');
       return work(epoch);
     });
     this.#tail = result
@@ -76,7 +81,7 @@ export class AgentBridge {
       { signal },
     );
   }
-  enter(signal) {
+  enter(signal, requestContext) {
     return this.#queue(
       async epoch => {
         if (this.#active)
@@ -96,7 +101,7 @@ export class AgentBridge {
         this.#pair = undefined;
         if (this.#closed || epoch !== this.#epoch || signal?.aborted)
           throw new Error('Entry was cancelled.');
-        const observation = await this.#client.enter();
+        const observation = await this.#client.enter(requestContext);
         this.#hasSession = true;
         if (this.#closed || epoch !== this.#epoch || signal?.aborted) {
           await this.#client.leave();
@@ -172,29 +177,61 @@ export class AgentBridge {
       timeout = setTimeout(() => finish(), Math.min(25_000, Math.max(0, waitMs)));
     });
   }
-  speak(text, id, signal) {
+  speak(text, id, signal, requestContext) {
     return this.#queue(
       async () => {
         this.#assertActive();
-        return { ...(await this.#client.speak(text, id)), commandId: id };
+        return { ...(await this.#client.speak(text, id, requestContext)), commandId: id };
       },
       { signal },
     );
   }
-  moveTo(x, y, floor, id, signal, avoidObjects) {
+  moveTo(x, y, floor, id, signal, avoidObjects, requestContext) {
     return this.#queue(
       async () => {
         this.#assertActive();
-        return { ...(await this.#client.moveTo(x, y, floor, id, avoidObjects)), commandId: id };
+        return {
+          ...(await this.#client.moveTo(x, y, floor, id, avoidObjects, requestContext)),
+          commandId: id,
+        };
       },
       { signal },
     );
   }
-  action(action, args, id, signal) {
+  action(action, args, id, signal, requestContext) {
     return this.#queue(
       async () => {
         this.#assertActive();
-        return { ...(await this.#client.action(action, args, id)), commandId: id };
+        return { ...(await this.#client.action(action, args, id, requestContext)), commandId: id };
+      },
+      { signal },
+    );
+  }
+  travel(room, id, signal, requestContext) {
+    return this.#queue(
+      async () => {
+        const source = this.#assertActive();
+        const result = await this.#client.action(
+          'travel',
+          {
+            operationId: id,
+            sourceSession: source.sessionId,
+            from: source.room,
+            to: room,
+          },
+          id,
+          requestContext,
+        );
+        if (result.accepted === true) {
+          // The authority already retired this presence. Never send leave against
+          // the replacement lease, including when an old watcher failed in flight.
+          this.#hasSession = false;
+          this.#epoch++;
+          this.#detach(
+            Object.assign(new Error('Entering the requested world.'), { code: 'world_changed' }),
+          );
+        }
+        return result;
       },
       { signal },
     );
@@ -211,11 +248,11 @@ export class AgentBridge {
       { signal },
     );
   }
-  reference(action, args, signal) {
+  reference(action, args, signal, requestContext) {
     return this.#queue(
       () => {
         if (this.#active) this.#assertActive();
-        return this.#client.action(action, args);
+        return this.#client.action(action, args, undefined, requestContext);
       },
       { signal },
     );

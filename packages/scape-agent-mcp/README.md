@@ -23,10 +23,21 @@ you own it. Agents remain ordinary participants without editor or moderator role
 Conversation requests are unlimited by default (`limits.maxModelCalls: 0`).
 To cap a run, enter a positive request count in guided setup or in the project configuration. Failed requests and private reply checks count toward a finite budget,
 and sleeping or reconnecting does not reset it. Per-turn limits and provider
-charges still apply. The optional decision model has its own budget. Temporary failures back off while
+charges still apply. The optional decision model has its own budget (default 500; `decision.maxRequests: 0` means unlimited). Temporary failures back off while
 basic behavior continues; rejected input is skipped, while credentials/credits or
 budget exhaustion suspend decisions. Recovery attempts count toward its budget. See
 [agent configuration](https://developer.scape.wtf/agents/configuration).
+
+`limits.maxOutputTokens` defaults to 2048 per request. Optional
+`limits.maxReviewOutputTokens` explicitly overrides that cap for private task,
+reply, owner-request and design reviews; omission inherits the default cap and
+preserves existing configurations. Both accept 128–16,384. Planning and public
+reply generation keep the default cap, and all roles retain the same request
+budget and timeouts. The shared `outputTokensForRole` helper resolves this rule;
+it does not select a model or authorize an action. For OpenRouter's exact
+`anthropic/claude-sonnet-5.5` model, whole-owner-request review uses medium effort
+at an effective 4096-token cap; other existing effort policies remain unchanged.
+This is a bounded review setting, not an attribution or completion guarantee.
 
 ## Shared continuous runtime
 
@@ -43,10 +54,51 @@ An optional `decision` configuration adds JEV, Clef/Clef-flash, System One-compa
 or structured-output endpoints, or a trusted owner adapter. The `./decision` export
 provides validated typed questions, cancellation, independent limits and fallback;
 reuse one client across presence sessions. See [decision models](https://developer.scape.wtf/agents/decision-models).
-Shared behavior queues observed requests fairly, preserves readable speech and server pursuits, scopes quiet/space to each visitor, and manages reachable object visits/use-on-arrival. Bounded recent exchanges and action outcomes feed decisions; supplied distributions gate uncertain actions. Idle exploration can inspect/use available features. The built-in provider policy privately checks reply grounding/relevance with the optional decision client or conversation provider, with one correction and a bounded fallback. These checks count toward existing provider request limits. Shared behavior includes bounded persistent encounter metadata with 30-day retention, scoped to origin/world/agent identity: opaque visitor keys, greeting timing and social boundaries, without names or transcripts. Storage can be inspected, disabled or cleared; native Windows falls back to temporary session memory. See [memory configuration](https://developer.scape.wtf/agents/configuration).
+Shared behavior queues observed requests fairly, keeps replies visible until the next thinking turn, explicit stop or departure, preserves server pursuits, scopes quiet/space to each visitor, and manages reachable object visits/use-on-arrival. Bounded recent exchanges and action outcomes feed decisions; supplied distributions gate uncertain actions. Idle exploration can inspect/use available features. The built-in provider policy privately checks reply grounding/relevance with the optional decision client or conversation provider, with one correction and a bounded fallback. These checks count toward existing provider request limits. Shared behavior includes bounded persistent encounter metadata with 30-day retention, scoped to origin/world/agent identity: opaque visitor keys, greeting timing and social boundaries, without names or transcripts. Storage can be inspected, disabled or cleared; native Windows falls back to temporary session memory. See [memory configuration](https://developer.scape.wtf/agents/configuration).
+
+Clear requests such as “Come here Scout” and “Scout, follow me” use the requesting
+player's observed identity and start movement before generating a reply. Approach
+tasks wait for confirmed arrival and report blocked or lost pursuits. Quotes,
+conditions and compound instructions remain with the scene-aware policy. An
+acknowledgment is not proof that an action happened; use task and world outcomes.
+Replacing or clearing live text retires its pending request, including late
+model replies and actions. Separate addressed deliveries retain their identities
+even when their text is identical. Quiet, space and stop requests still apply.
+
+Without a separate decision provider, the built-in policy uses its existing
+provider for a private, typed intent decision, using the optional planning model. Routing and ordered
+task-plan reviews share the configured request budget and cancellation signal.
+Conversation-only decisions cannot authorize scenery edits. Participant gizmo
+actions require current inspection and an offered control matching the requested
+effect; having a Roll button does not make Reset available. Multi-step physical
+plans are checked for omitted steps, order and observed targets before dispatch.
+During physical planning, the model can inspect, submit a complete plan or
+explicitly defer for a missing prerequisite or clarification. Speech alone cannot
+complete that planning phase. Private short references resolve to exact observed
+IDs and inspected controls before the public task queue sees them.
+Complete literal requirements enforce exact effects, targets and order, including
+rejection of extra actions. Fully grounded approach/follow/stop sequences use
+native checks. Fully resolved literal sequences can queue after classification
+and complete inspection of unique controls without inputs or confirmation.
+Broader controls and unresolved language retain semantic planning and review. A private
+deferral publishes one bounded, honest status without further actions. Malformed
+typed routing gets one repair within the original deadline and request budget.
+Conflicting external edit classifications receive one independent planning-model
+assessment for the current signed owner request. Unresolved disagreements do not
+authorize edits. An unsupported claim about a named, observed gizmo must follow
+current control inspection when that discovery path is available.
+
+Queued controls refresh their action credentials only when the authority supplies
+version-two stable bindings for the same object and control. Configuration,
+connected wiring, schema or permission changes stop refresh; ordinary state
+updates can preserve it. This works for installed gizmos as well as built-in
+skills. Older hosts retain original-token execution and cannot use this refresh
+path. Deploy the compatible backend before the new runner.
+
+Model interpretation can still fail; applications should test actual outcomes.
 
 The built-in runner policy in this package supports OpenAI and xAI/Grok Responses, Anthropic
-Messages, OpenRouter, Gemini, Ollama, LM Studio and Chat Completions-compatible endpoints. It discovers the
+Messages, OpenRouter, Gemini, Ollama, LM Studio and Chat Completions-compatible endpoints. Anthropic models accessed through OpenRouter use automatic tool selection, matching the direct Anthropic adapter, because forced tool selection is unsupported by some models. The runner still validates every private result and bounds retries when no tool is selected. It discovers the
 current MCP schemas, supplies only public world tools, runs model tool requests
 sequentially, and bounds context, provider requests and turn duration. Credentials
 remain in the owner process; model selection and personality come from
@@ -290,14 +342,21 @@ allowlisted diagnostic events, and `onControls(controls)` for `cancelTask()`,
 events contain explicitly saved player notes, so treat them as private local data.
 Request diagnostics are emitted even when text logging is standard.
 
-Shared behavior offers `agent_task` to the conversation model: up to eight
-ordered `visit`, `use`, `approach` or `express` steps with observed target IDs.
+Shared behavior offers `agent_task` to the conversation model: up to 512 input
+steps and 4,096 expanded steps. Supported actions include `visit`, `use`,
+`approach`, `follow`, `stop`, `express`, `wait` and `melody`, with observed target
+IDs where applicable. Stop waits for the server receipt before the next step;
+follow waits until holding beside its player and continues following afterward.
 Tasks wait for actual arrival/tool outcomes, support cancellation and do not
 survive reconnection. Task results enter normal reply review before an
 acknowledgement is published. `createWorldBehavior` also exposes `cancelTask()`
 and accepts `onEvent`; `createBehaviorMemory` accepts a `notes` scope.
 
-Optional `memory.conversationNotes: true` enables explicitly requested local notes.
+Optional `memory.conversationNotes: true` enables explicit notes through the shared harness. A compatible host uses authenticated owner-only durable notes; legacy hosts retain the private local store described below. Hosted companions require the remote protocol and do not silently fall back to local files. `Remember that …` stores the owner's exact preference; `Forget my notes` deletes it. Remote notes follow the stable agent across restart and travel, with 20 entries of 500 characters and 30-day retention. The current CLI dashboard can refresh or delete remote notes through its private owner controls. The standalone `agent memory notes` commands inspect the legacy local store only.
+
+The owner can ask `Go to <world name or code>` or `Join me in <world name or code>`. Unique eligible destinations travel immediately through the same harness; ambiguous names require a code. Arrival creates a fresh session with no old tasks or scene context. Durable notes and prepaid time remain; editing access must be granted for the destination.
+
+The legacy local store remains available on hosts without this protocol.
 The `@scape-wtf/agent-mcp/notes` export provides `openConversationNotes({ directory,
 readOnly?, now? })`, returning `list()`, `forget(id)`, `scope({ origin, room, agent })`
 and `close()`. A scope provides `list(visitorKey)`, `remember(visitorKey, text)` and
@@ -305,8 +364,27 @@ and `close()`. A scope provides `list(visitorKey)`, `remember(visitorKey, text)`
 note, 20 per visitor/scope, 256 total, 30 days. This is separate from encounter
 metadata; never pass model-invented facts to `remember` as player consent.
 
+A supplied `ConversationNotesScope` must also provide `watch(visitorKey)`, returning
+`{ signal, pending, close() }`. The signal identifies the current removal
+generation. Before a deletion can race a draft, replace it and abort the old
+signal; keep `pending` true until the operation settles. Expiry and eviction also
+retire affected context. A new or reopened watch must observe pending removal,
+and closing the store retires all active generations. Release each watch with
+`close()` when its consumer leaves. The built-in private store implements this
+contract without changing its version-1 file format. Custom mutable adapters
+without `watch` are rejected by `createWorldBehavior`; update them before upgrading.
+
+The shared harness retires removed-note dialogue and speech history and blocks
+stale in-flight replies. Other saved notes and physical task receipts remain
+separate. Deletion does not erase previously published chat, provider records or
+optional reply traces. `runAgent` rejects enabled conversation notes combined
+with `conversationHandoff` before connecting: the current resumable handoff lacks
+a deletion contract. Remote-note sessions also disable reply tracing; hosted logs do not receive private note-management events. Deletion retires future commands and drafts that depend on the old generation, but cannot undo effects already accepted by the world.
+
 ## Owner-assigned world editing
 
-With a compatible host, the world owner grants an individual pairing editing access under **World settings → Agent editing access** and asks for edits in ordinary world chat. The managed runner passes the exact authorized message to its editing planner. Custom controllers use `scape_world_work` to inspect assignments, submit groups of scene edits and report blockers. See the [assignment protocol](transport.md#world-owner-work).
+With a compatible host, the world owner grants an individual pairing editing access under **World settings → Agent editing access** and asks for edits in ordinary world chat. The managed runner passes the exact authorized message to its editing planner. Custom controllers use `scape_world_work` to inspect assignments, submit groups of scene edits and report blockers.
+
+Installed gizmos can be discovered by their names, hints and declared signal mechanics. The editing palette includes configuration defaults and, when available, `configurationFields` with allowed choices and limits from the actual editor form. Inspect a target for its current values and controls before revising unfamiliar settings. Field constraints describe that snapshot and may change with other settings; the host still validates every edit. An unavailable authored form reports `configurationInspection` without exposing private exception text or hiding other installed types.
 
 In ordinary owner chat, try “Find a reference image of a Japanese rock garden and build a small garden like it east of me.” The standard runner can search Wikimedia Commons without a key, inspect a proportional color grid, and choose scene items to interpret the design. For a direct copy in colored tiles, ask for a mosaic and specify its location and longest side (1–21 cells). Transparent cells stay empty. The runner checks the footprint before submitting a mosaic and includes the source in its completion reply. Set `BRAVE_SEARCH_API_KEY` in the runner environment to use Brave Image Search as the default for broader web coverage. Search and image availability depend on the provider.

@@ -6,6 +6,7 @@ const actions = new Set([
   'scape_activity',
   'scape_speak',
   'scape_move_to',
+  'scape_travel',
   'scape_step',
   'scape_stop',
   'scape_interact',
@@ -22,7 +23,16 @@ const lifecycle = new Set(['scape_pair', 'scape_enter', 'scape_leave']);
 export function mcpTools(client) {
   return {
     async call(name, args = {}, options = {}) {
-      const result = await client.callTool({ name, arguments: args }, undefined, options);
+      const { requestContext, ...requestOptions } = options;
+      const result = await client.callTool(
+        {
+          name,
+          arguments: args,
+          ...(requestContext ? { _meta: { 'scape/request-context': requestContext } } : {}),
+        },
+        undefined,
+        requestOptions,
+      );
       const value =
         result.structuredContent ??
         JSON.parse(result.content.find(item => item.type === 'text')?.text ?? '{}');
@@ -45,6 +55,7 @@ export class AgentActivity {
   #previous;
   #gizmoSequence = 0;
   #speech = new Map();
+  #rosterSpeech = new Map();
   #directed = new Set();
   update(state) {
     const previous = this.#previous;
@@ -59,11 +70,46 @@ export class AgentActivity {
     for (const player of state.players) {
       const old = this.#speech.get(player.id);
       // A newly visible settled bubble is context, not evidence of a new message.
-      const changed = old && (old.revision !== player.textRevision || old.text !== player.text);
-      const pending = changed || (old?.pending ?? !player.settled);
+      const authority = state.limits?.speechOccurrences === 1;
+      const sameVisit = old && old.visit === player.speechVisit;
+      // The roster exposes only occurrence identities outside hearing range.
+      // A new call can make a distant speaker visible in the same snapshot;
+      // compare their previous identity instead of dropping that call as history.
+      const baseline = this.#rosterSpeech.get(player.id);
+      const freshArrival =
+        !old &&
+        authority &&
+        ready &&
+        wasReady &&
+        baseline &&
+        baseline.floor === player.floor &&
+        player.floor === state.self?.floor &&
+        previous.self.floor === state.self?.floor &&
+        baseline.visit === player.speechVisit &&
+        typeof player.speechVisit === 'string' &&
+        typeof baseline.occurrence === 'string' &&
+        typeof player.speechOccurrence === 'string' &&
+        baseline.occurrence !== player.speechOccurrence;
+      const changed =
+        old &&
+        (old.revision !== player.textRevision ||
+          old.text !== player.text ||
+          old.occurrence !== player.speechOccurrence);
+      // A new authority visit is a baseline, not a new instruction. Within that
+      // visit, even identical text can represent a fresh coalesced occurrence.
+      const arrivalRetired =
+        old?.freshArrival &&
+        (!ready || !wasReady || old.floor !== player.floor || old.selfFloor !== state.self?.floor);
+      const pending = arrivalRetired
+        ? false
+        : authority && !sameVisit
+          ? !!freshArrival
+          : changed || (old?.pending ?? !player.settled);
       if (
         ready &&
-        (player.directedMessage ? !this.#directed.has(player.directedMessage) : old && pending) &&
+        (player.directedMessage
+          ? !this.#directed.has(player.directedMessage)
+          : (old || freshArrival) && pending) &&
         player.settled &&
         player.text.trim() &&
         (player.directedMessage || !['…', '...'].includes(player.text.trim()))
@@ -77,10 +123,25 @@ export class AgentActivity {
       }
       this.#speech.set(player.id, {
         revision: player.textRevision,
+        occurrence: player.speechOccurrence,
+        visit: player.speechVisit,
         text: player.text,
         pending: !ready || !player.settled ? pending : false,
+        freshArrival: !!pending && (!!freshArrival || !!old?.freshArrival),
+        floor: player.floor,
+        selfFloor: state.self?.floor,
       });
     }
+    this.#rosterSpeech = new Map(
+      (state.roster ?? []).slice(0, 100).map(player => [
+        player.id,
+        {
+          floor: player.floor,
+          visit: player.speechVisit,
+          occurrence: player.speechOccurrence,
+        },
+      ]),
+    );
     for (const interaction of state.gizmoActivity ?? []) {
       if (ready && wasReady && interaction.sequence > this.#gizmoSequence)
         events.push({ type: 'gizmo', interaction });
@@ -103,6 +164,39 @@ export class AgentActivity {
     return events;
   }
 }
+
+// Reasoning may span many observations. Keep current snapshot changes rather
+// than accumulating obsolete movement/presence transitions as queued messages.
+// Speech and witnessed gizmo events retain their own identities and ordering.
+function appendSnapshotEvents(pending, changes) {
+  const result = [...pending];
+  for (const event of changes) {
+    if (['participants', 'movement', 'pursuit'].includes(event.type)) {
+      const index = result.findIndex(previous => previous.type === event.type);
+      const previous = index < 0 ? undefined : result.splice(index, 1)[0];
+      if (event.type === 'participants') {
+        const joined = new Set(previous?.joined),
+          left = new Set(previous?.left);
+        for (const id of event.joined) {
+          if (!left.delete(id)) joined.add(id);
+        }
+        for (const id of event.left) {
+          if (!joined.delete(id)) left.add(id);
+        }
+        if (joined.size || left.size)
+          result.push({ type: 'participants', joined: [...joined], left: [...left] });
+        continue;
+      }
+    }
+    result.push(event);
+  }
+  return result;
+}
+
+const eventQueueFull = () =>
+  Object.assign(new Error('Agent event queue is full; runner stopped'), {
+    code: 'event_queue_full',
+  });
 
 /** Run one entered session. Observation continues independently of reasoning. */
 export async function runAgentSession({
@@ -131,7 +225,9 @@ export async function runAgentSession({
     running = false,
     events = [],
     turnController,
-    providerFailures = 0;
+    providerFailures = 0,
+    travelPending = false,
+    travelObservationFailure;
   let thinking = false,
     displayedText = observation.self?.text ?? '',
     pendingText,
@@ -147,6 +243,12 @@ export async function runAgentSession({
       failure = error;
       stop();
     }
+  };
+  const settleTravel = accepted => {
+    travelPending = false;
+    const previousVisitFailure = travelObservationFailure;
+    travelObservationFailure = undefined;
+    if (!accepted && previousVisitFailure) fail(previousVisitFailure);
   };
   const latestEvents = pending => {
     const latest = new Map();
@@ -164,6 +266,10 @@ export async function runAgentSession({
         throw new Error('Session lifecycle belongs to the owner. Use context.stop() to leave.');
       if (observation.status !== 'connected' || !observation.self)
         throw new Error('Wait for a connected agent observation');
+      if (name === 'scape_travel' && travelPending)
+        throw Object.assign(new Error('A world transfer is already pending.'), {
+          code: 'task_pending',
+        });
       const combined = options.signal
         ? AbortSignal.any([controller.signal, options.signal])
         : controller.signal;
@@ -180,11 +286,34 @@ export async function runAgentSession({
       const argumentsWithId = actions.has(name)
         ? { ...args, commandId: args.commandId ?? `t${Date.now()}_${randomUUID()}` }
         : args;
+      // The old observer can close before the accepted travel acknowledgement
+      // crosses MCP. Preserve that reply so hosted relocation ends normally.
+      if (name === 'scape_travel') travelPending = true;
       try {
-        const result = await tools.call(name, argumentsWithId, { ...options, signal: combined });
+        const requestContext =
+          options.requestContext ??
+          (observation.limits?.requestContext === 1
+            ? { version: 1, notesGeneration: observation.ownerNotes?.generation ?? 0 }
+            : undefined);
+        const result = await tools.call(name, argumentsWithId, {
+          ...options,
+          ...(requestContext ? { requestContext } : {}),
+          signal: combined,
+        });
+        if (name === 'scape_travel' && result.accepted === true) {
+          settleTravel(true);
+          if (result.requiresReassignment === true) stop();
+          else
+            fail(
+              Object.assign(new Error('Entering the requested world.'), { code: 'world_changed' }),
+            );
+          return result;
+        }
+        if (name === 'scape_travel') settleTravel(false);
         controller.signal.throwIfAborted();
         return result;
       } catch (error) {
+        if (name === 'scape_travel' && travelPending) settleTravel(false);
         if (version !== undefined && version === textVersion) {
           displayedText = previousText;
           pendingText = previousPending;
@@ -196,7 +325,19 @@ export async function runAgentSession({
           ['editing_not_granted', 'edit_forbidden', 'invalid_edit', 'protected_object'].includes(
             error.code,
           );
-        if (connectionFailure(error) || ([401, 403].includes(error.status) && !rejectedEdit))
+        const scopedDenial = [
+          'notes_unavailable',
+          'notes_authority',
+          'notes_consent',
+          'travel_forbidden',
+          'travel_owner_only',
+          'request_superseded',
+          'request_context_required',
+        ].includes(error.code);
+        if (
+          connectionFailure(error) ||
+          ([401, 403].includes(error.status) && !rejectedEdit && !scopedDenial)
+        )
           fail(error);
         throw error;
       }
@@ -206,25 +347,28 @@ export async function runAgentSession({
   // own lease so finishing an older phase cannot clear another producer's work.
   const activityOwners = new Map();
   let publishedActivity = '',
+    publishedActivityContext,
     activityQueue = Promise.resolve();
   const publishActivity = () => {
     if (!observation.limits?.agentActivity || controller.signal.aborted) return Promise.resolve();
     activityQueue = activityQueue
       .then(async () => {
         if (controller.signal.aborted) return;
-        const next =
-          ['work', 'task', 'handoff', 'turn']
-            .map(key => activityOwners.get(key)?.value)
-            .find(Boolean) ?? '';
-        if (publishedActivity === next) return;
-        await scopedTools.call('scape_activity', { activity: next });
+        const active = ['work', 'task', 'handoff', 'turn']
+          .map(key => activityOwners.get(key))
+          .find(owner => owner?.value);
+        const next = active?.value ?? '';
+        const requestContext = activityOwners.get('turn')?.requestContext;
+        if (publishedActivity === next && publishedActivityContext === requestContext) return;
+        await scopedTools.call('scape_activity', { activity: next }, { requestContext });
         publishedActivity = next;
+        publishedActivityContext = requestContext;
       })
       .catch(() => {}); // A presentation failure must not interrupt an accepted action.
     return activityQueue;
   };
-  const openActivity = channel => {
-    const owner = { value: '' };
+  const openActivity = (channel, requestContext) => {
+    const owner = { requestContext, value: '' };
     activityOwners.set(channel, owner);
     return {
       update(value) {
@@ -254,13 +398,15 @@ export async function runAgentSession({
     get thinking() {
       return thinking;
     },
-    async setThinking(value) {
+    async setThinking(value, requestContext) {
+      const starting = value && !thinking;
       thinking = value;
       if (controller.signal.aborted || observation.status !== 'connected' || !observation.self)
         return;
       if (observation.limits?.agentActivity) {
         if (value) {
-          turnActivity ??= openActivity('turn');
+          if (starting && displayedText) await scopedTools.call('scape_speak', { text: '' });
+          turnActivity ??= openActivity('turn', requestContext);
           await turnActivity.update('thinking');
         } else {
           const prior = turnActivity;
@@ -269,7 +415,8 @@ export async function runAgentSession({
         }
         return;
       }
-      if (value && !displayedText) await scopedTools.call('scape_speak', { text: '…' });
+      if (value && (starting || !displayedText))
+        await scopedTools.call('scape_speak', { text: '…' });
       else if (!value && displayedText === '…') await scopedTools.call('scape_speak', { text: '' });
     },
     interrupt() {
@@ -279,7 +426,7 @@ export async function runAgentSession({
       if (controller.signal.aborted || observation.status !== 'connected') return;
       if (!events.some(event => event.type === 'idle')) {
         if (events.length >= maxPendingEvents) {
-          fail(new Error('Agent event queue is full; runner stopped'));
+          fail(eventQueueFull());
           return;
         }
         events.push({ type: 'idle' });
@@ -290,8 +437,30 @@ export async function runAgentSession({
       return observation;
     },
   };
+  const eventIsCurrent = event => {
+    if (event.type === 'gizmo')
+      return observation.gizmoActivity?.some(
+        interaction => interaction.sequence === event.interaction.sequence,
+      );
+    if (event.type !== 'speech') return true;
+    return observation.players.some(
+      player =>
+        player.id === event.player.id &&
+        player.settled &&
+        player.text === event.player.text &&
+        player.textRevision === event.player.textRevision &&
+        player.speechOccurrence === event.player.speechOccurrence &&
+        player.speechVisit === event.player.speechVisit &&
+        player.floor === event.player.floor &&
+        player.directedMessage === event.player.directedMessage,
+    );
+  };
   const dispatch = () => {
     if (running || !events.length || !agent?.onTurn || controller.signal.aborted) return;
+    // A live bubble can be replaced while another turn is reasoning or while
+    // provider recovery is waiting. It is not a durable queue of old commands.
+    events = events.filter(eventIsCurrent);
+    if (!events.length) return;
     const batch = events;
     events = [];
     running = true;
@@ -304,10 +473,10 @@ export async function runAgentSession({
       get thinking() {
         return thinking;
       },
-      async setThinking(value) {
+      async setThinking(value, requestContext) {
         if (value) turnSignal.throwIfAborted();
         // Cleanup still works when just this decision was interrupted.
-        await context.setThinking(value);
+        await context.setThinking(value, requestContext);
       },
       get observation() {
         return observation;
@@ -388,20 +557,12 @@ export async function runAgentSession({
       pendingText = undefined;
     }
     const changes = activity.update(state);
-    // Remove queued speech which is no longer visible/authorized in the current snapshot.
-    const visible = new Set(state.players.map(player => player.id));
-    events = events.filter(event =>
-      event.type === 'gizmo'
-        ? state.gizmoActivity?.some(
-            interaction => interaction.sequence === event.interaction.sequence,
-          )
-        : event.type !== 'speech' || visible.has(event.player.id),
-    );
+    // Retire replaced/cleared drafts as well as departed or hidden speakers.
+    events = events.filter(eventIsCurrent);
     if (agent.onTurn) {
-      events.push(...changes);
+      events = appendSnapshotEvents(events, changes);
       if (providerFailures) events = latestEvents(events);
-      if (events.length > maxPendingEvents)
-        throw new Error('Agent event queue is full; runner stopped');
+      if (events.length > maxPendingEvents) throw eventQueueFull();
     }
     agent.onObservation?.(state, changes, context);
     dispatch();
@@ -432,7 +593,10 @@ export async function runAgentSession({
         await delay(25, undefined, { signal: controller.signal });
       }
     };
-    void observe().catch(fail);
+    void observe().catch(error => {
+      if (travelPending) travelObservationFailure ??= error;
+      else fail(error);
+    });
     await whenStopped;
     if (failure) throw failure;
   } finally {

@@ -270,13 +270,112 @@ export function observeRideExperience(view, { boarding, approach, anchor, observ
     );
 }
 
+/** Optional review evidence, not a requirement that every edited mechanism be a ride. */
+export function proposedMotionEvidence(
+  view,
+  operations,
+  { observation, projection = projectLayout(view, operations, observation) } = {},
+) {
+  const touched = new Set(projection.changed.map(at));
+  const world = rideWorld(
+    projection.after,
+    view.palette ?? [],
+    projection.actors ?? [],
+    projection.owner,
+  );
+  if (!world.entries.some(item => touched.has(at(item)))) return;
+  try {
+    return {
+      status: 'verified',
+      ride: validateRideExperience(view, operations, { observation, projection }),
+    };
+  } catch (error) {
+    if (error.code !== 'invalid_edit') throw error;
+    return { status: 'unverified', detail: error.message };
+  }
+}
+
+/** Settings come from the projected scene, including preserved fields and catalog defaults. */
+export function projectedConfiguration(projection) {
+  return projection.changed.flatMap(({ before, after }) =>
+    after?.values || before?.values
+      ? [
+          {
+            x: (after ?? before).x,
+            y: (after ?? before).y,
+            before: before && {
+              emoji: before.emoji,
+              values: before.values,
+              conveyorEmoji: before.conveyorEmoji,
+            },
+            proposed: after && {
+              emoji: after.emoji,
+              values: after.values,
+              conveyorEmoji: after.conveyorEmoji,
+            },
+          },
+        ]
+      : [],
+  );
+}
+
+/** Review evidence is a prediction, never a saved effect or proof of artistic attribution. */
+export function projectedMechanics(
+  view,
+  operations,
+  { observation, projection = projectLayout(view, operations, observation), motionEvidence } = {},
+) {
+  const motion =
+    motionEvidence ?? proposedMotionEvidence(view, operations, { observation, projection });
+  const route = motion?.ride?.after;
+  return {
+    sourceRevision: view.revision,
+    unprojectedOperations: [
+      ...new Set([
+        ...projection.unresolved,
+        ...operations.filter(op => ['connect', 'disconnect'].includes(op.op)).map(op => op.op),
+      ]),
+    ],
+    configuredItems: projectedConfiguration(projection),
+    motion: motion
+      ? {
+          status: motion.status,
+          detail: motion.detail,
+          route: route && {
+            distance: route.distance,
+            boarding: route.boarding,
+            approach: route.approach,
+            exit: route.exit,
+            loop: route.loop === true,
+            path: route.path,
+            orderedItems: route.path.flatMap(({ x, y }) =>
+              projection.after.atAll(x, y).map(item => ({
+                x,
+                y,
+                emoji: item.emoji,
+                values: item.values,
+                conveyorEmoji: item.conveyorEmoji,
+              })),
+            ),
+          },
+        }
+      : null,
+  };
+}
+
 /** A successful projection is evidence for the planner. Scene authority still validates the edit. */
 export function validateRideExperience(
   view,
   operations,
-  { longer = false, boarding, approach, anchor, observation } = {},
+  {
+    longer = false,
+    boarding,
+    approach,
+    anchor,
+    observation,
+    projection = projectLayout(view, operations, observation),
+  } = {},
 ) {
-  const projection = projectLayout(view, operations, observation);
   if (!view.area || projection.unresolved.length)
     reject(
       'Inspect the complete ride and its current edit targets before verifying the proposed route.',

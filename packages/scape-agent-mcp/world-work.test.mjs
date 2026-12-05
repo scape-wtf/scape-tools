@@ -554,16 +554,18 @@ test('a score refinement rejects an unoffered removal and only retunes its commi
     instruction: 'Mozart!',
     area: { minX: 0, maxX: 9, minY: 0, maxY: 9 },
     items: [
-      { id: 'key', emoji: '🎹', x: 2, y: 1 },
-      { id: 'tree', emoji: '🌲', x: 6, y: 1 },
+      { id: '2,1,🎹', emoji: '🎹', x: 2, y: 1 },
+      { id: '6,1,🌲', emoji: '🌲', x: 6, y: 1 },
     ],
   };
   const submissions = [],
     receipts = [],
-    offered = [];
+    offered = [],
+    reviews = [],
+    speech = [];
   const choices = [
-    ['finish', { operations: [{ op: 'remove', ids: ['tree'] }] }],
-    ['place_score', { x: 0, y: 0, notes: ['C4', 'G4'] }],
+    ['finish', { operations: [{ op: 'remove', ids: ['6,1,🌲'] }] }],
+    ['place_score', { x: 0, y: 0, notes: ['C4', 'G4'], afterBuild: null }],
   ];
   const handler = ownerWorkHandler({
     config: {
@@ -577,15 +579,37 @@ test('a score refinement rejects an unoffered removal and only retunes its commi
     onFinished: (...args) => receipts.push(args),
     tools: {
       call: async (name, args) => {
-        if (name === 'scape_speak') return {};
+        if (name === 'scape_speak') {
+          speech.push(args.text);
+          return {};
+        }
         if (args.action === 'inspect') return view;
         submissions.push(args);
         return { status: 'complete', revision: 10 };
       },
     },
     fetchImpl: async (_url, opts) => {
-      offered.push(JSON.parse(opts.body).tools.map(t => t.function.name));
-      const [name, args] = choices.shift();
+      const request = JSON.parse(opts.body);
+      const reviewing = request.tools[0].function.name === 'review_owner_request';
+      if (reviewing) {
+        const input = JSON.parse(request.messages.at(-1).content);
+        reviews.push(input);
+        assert.deepEqual(input.proposedOperations, [
+          { op: 'configure', id: 's0', values: { pitch: 'C', range: '4' } },
+          { op: 'place', items: [{ x: 3, y: 1, emoji: '🎹', values: { pitch: 'G', range: '4' } }] },
+        ]);
+        assert.equal(input.participantAfterBuild, null);
+        assert.deepEqual(input.participantScore, [
+          { x: 2, y: 1, note: 'C4' },
+          { x: 3, y: 1, note: 'G4' },
+        ]);
+      } else offered.push(request.tools.map(t => t.function.name));
+      const [name, args] = reviewing
+        ? [
+            'review_owner_request',
+            { verdict: reviews.at(-1).final ? 'complete' : 'valid_progress' },
+          ]
+        : choices.shift();
       return Response.json({
         choices: [
           {
@@ -600,11 +624,15 @@ test('a score refinement rejects an unoffered removal and only retunes its commi
     },
   });
   await handler(true);
+  assert.deepEqual(speech, [
+    'The changes are saved. The requested follow-up action is still pending.',
+  ]);
   assert.equal(offered.length, 2);
+  assert.equal(reviews.length, 1);
   assert.ok(offered.every(names => names.includes('place_score') && !names.includes('finish')));
   assert.equal(submissions.length, 1);
   assert.deepEqual(submissions[0].operations, [
-    { op: 'configure', id: 'key', values: { pitch: 'C', range: '4' } },
+    { op: 'configure', id: '2,1,🎹', values: { pitch: 'C', range: '4' } },
     { op: 'place', items: [{ x: 3, y: 1, emoji: '🎹', values: { pitch: 'G', range: '4' } }] },
   ]);
   assert.deepEqual(receipts[0][4].score, [
@@ -831,7 +859,8 @@ test('wide drops check the last window before writing and resume an acknowledged
 
 test('a corrected owner edit sees only the move confirmed at the current revision', async () => {
   const prompts = [],
-    finishes = [];
+    finishes = [],
+    reviews = [];
   let revision = 2,
     turn = 0;
   const work = ownerWorkHandler({
@@ -856,18 +885,34 @@ test('a corrected owner edit sees only the move confirmed at the current revisio
             instruction: turn
               ? 'Put it back and shift the other one.'
               : 'Move the west tree down one.',
-            items: [{ id: 'tree', x: 5, y: 7, emoji: '🌲' }],
+            items: [{ id: '5,7,🌲', x: 5, y: 7, emoji: '🌲' }],
             palette: [],
           };
         return { status: args.status ?? 'complete', revision: ++revision, detail: 'Received.' };
       },
     },
     fetchImpl: async (_, init) => {
-      prompts.push(JSON.parse(JSON.parse(init.body).messages.at(-1).content));
-      const name = turn ? 'blocked' : 'finish';
-      const args = turn
-        ? { detail: 'Waiting.' }
-        : { operations: [{ op: 'move', ids: ['tree'], dx: 0, dy: 1 }], more: false };
+      const request = JSON.parse(init.body);
+      const input = JSON.parse(request.messages.at(-1).content);
+      const reviewing = request.tools[0].function.name === 'review_owner_request';
+      if (reviewing) {
+        reviews.push(input);
+        assert.equal(turn, 0);
+        assert.equal(input.currentScene.revision, 2);
+        assert.deepEqual(input.proposedOperations, [{ op: 'move', ids: ['s0'], dx: 0, dy: 1 }]);
+        assert.equal(input.participantAfterBuild, null);
+        assert.equal(input.participantScore, null);
+      } else prompts.push(input);
+      const name = reviewing ? 'review_owner_request' : turn ? 'blocked' : 'finish';
+      const args = reviewing
+        ? { verdict: input.final ? 'complete' : 'valid_progress' }
+        : turn
+          ? { detail: 'Waiting.' }
+          : {
+              operations: [{ op: 'move', ids: ['5,7,🌲'], dx: 0, dy: 1 }],
+              more: false,
+              afterBuild: null,
+            };
       return Response.json({
         choices: [
           {
@@ -884,6 +929,7 @@ test('a corrected owner edit sees only the move confirmed at the current revisio
   await work(true);
   turn++;
   await work(true);
+  assert.equal(reviews.length, 1);
   turn++;
   await work(true);
   assert.deepEqual(prompts[1].previousOwnerMove, [
@@ -941,6 +987,338 @@ test('authority-confirmed chat cancellation aborts only its own in-flight planne
   await running;
   assert.equal(submitted, 0);
   assert.deepEqual(messages, []);
+});
+
+test('BUG-582: cancellation during initial inspection retires its delayed job before model planning', async () => {
+  let releaseInspection;
+  const inspection = new Promise(resolve => {
+    releaseInspection = resolve;
+  });
+  let inspected;
+  const inspecting = new Promise(resolve => {
+    inspected = resolve;
+  });
+  const submissions = [],
+    requests = [];
+  let current = 'cancelled';
+  const view = () => ({
+    job: current,
+    step: 0,
+    revision: 1,
+    chat: true,
+    instruction: 'Place one blue square at 3,3.',
+    items: [],
+    palette: [],
+  });
+  const work = ownerWorkHandler({
+    config: {
+      provider: { type: 'openrouter', model: 'fixture', baseUrl: 'https://model.invalid' },
+      limits: { turnTimeoutMs: 1000, maxModelCalls: 5, maxOutputTokens: 512 },
+    },
+    budget: { calls: 0 },
+    signal: new AbortController().signal,
+    log() {},
+    tools: {
+      async call(name, args) {
+        if (name === 'scape_speak') return {};
+        if (args.action === 'inspect') {
+          if (current === 'cancelled') {
+            inspected();
+            return inspection;
+          }
+          return view();
+        }
+        submissions.push(args);
+        return { status: 'complete' };
+      },
+    },
+    fetchImpl: async (_url, init) => {
+      requests.push(JSON.parse(init.body));
+      return Response.json({
+        choices: [
+          {
+            finish_reason: 'tool_calls',
+            message: {
+              role: 'assistant',
+              tool_calls: [
+                {
+                  id: 'place',
+                  function: {
+                    name: 'finish',
+                    arguments: JSON.stringify({
+                      operations: [{ op: 'place', items: [{ emoji: '🟦', x: 3, y: 3 }] }],
+                      more: false,
+                    }),
+                  },
+                },
+              ],
+            },
+          },
+        ],
+      });
+    },
+  });
+  const running = work(true);
+  await inspecting;
+  work(false, 'cancelled');
+  releaseInspection(view());
+  await running;
+  assert.equal(requests.length, 0, 'a cancelled job must not start a model request');
+  assert.equal(submissions.length, 0, 'a cancelled job must not submit its stale plan');
+  await work(true);
+  assert.equal(requests.length, 0, 'a repeated stale snapshot cannot revive cancelled work');
+
+  current = 'replacement';
+  work(false, 'unrelated');
+  await work(true);
+  assert.equal(requests.length, 1, 'the replacement remains immediately runnable');
+  assert.equal(submissions.length, 1);
+  assert.equal(submissions[0].job, 'replacement');
+});
+
+test('BUG-591: a failed optional image search does not poison an unrelated existing-item edit', async () => {
+  for (const kind of ['existing-edit', 'new-build', 'explicit-reference']) {
+    const committed = [],
+      requests = [];
+    const operations =
+      kind === 'new-build'
+        ? [{ op: 'place', items: [{ x: 4, y: 3, emoji: '🌷' }] }]
+        : [{ op: 'separate', id: '3,3,🔘', part: 'conveyor' }];
+    const work = ownerWorkHandler({
+      config: {
+        provider: { type: 'openrouter', model: 'fixture', baseUrl: 'https://model.invalid' },
+        limits: { turnTimeoutMs: 1000, maxModelCalls: 2, maxOutputTokens: 512 },
+      },
+      budget: { calls: 0 },
+      signal: new AbortController().signal,
+      log() {},
+      braveKey: '',
+      referenceFetch: async () => Response.json({ query: { pages: [] } }),
+      tools: {
+        async call(name, args) {
+          if (name === 'scape_speak') return {};
+          if (args.action === 'inspect')
+            return {
+              job: 'existing',
+              revision: 1,
+              step: 0,
+              chat: true,
+              instruction:
+                kind === 'explicit-reference'
+                  ? 'Find a reference image and remove the belt to match it.'
+                  : kind === 'new-build'
+                    ? 'Place a tulip beside the pad.'
+                    : 'Take only the belt off the pressure pad. Keep the pad connected to its lamp.',
+              items: [{ id: '3,3,🔘', emoji: '🔘', x: 3, y: 3, conveyorEmoji: '⬇️' }],
+              palette: [],
+            };
+          if (args.operations) committed.push(args.operations);
+          return { status: args.status ?? 'complete' };
+        },
+      },
+      fetchImpl: async (_url, init) => {
+        requests.push(JSON.parse(init.body));
+        const first = requests.length === 1;
+        return Response.json({
+          choices: [
+            {
+              finish_reason: 'tool_calls',
+              message: {
+                role: 'assistant',
+                tool_calls: [
+                  {
+                    id: 'request',
+                    function: {
+                      name: first ? 'search_images' : 'finish',
+                      arguments: JSON.stringify(
+                        first
+                          ? { query: 'pressure pad', provider: 'commons' }
+                          : { operations, more: false },
+                      ),
+                    },
+                  },
+                ],
+              },
+            },
+          ],
+        });
+      },
+    });
+    await work(true);
+    assert.equal(requests.length, 2, kind);
+    assert.deepEqual(committed, kind !== 'explicit-reference' ? [operations] : [], kind);
+  }
+});
+
+test('BUG-587: ordinary owner edits retain output budget for a complete tool plan', async () => {
+  for (const model of ['openai/gpt-oss-20b', 'openai/gpt-oss-120b', 'openai/gpt-oss-120b:free']) {
+    const committed = [],
+      requests = [];
+    const operations = [{ op: 'place', items: [{ emoji: '🟦', x: 3, y: 3 }] }];
+    const work = ownerWorkHandler({
+      config: {
+        provider: { type: 'openrouter', model, baseUrl: 'https://model.invalid' },
+        limits: { turnTimeoutMs: 1000, maxModelCalls: 1, maxOutputTokens: 2048 },
+      },
+      budget: { calls: 0 },
+      signal: new AbortController().signal,
+      log() {},
+      tools: {
+        async call(name, args) {
+          if (name === 'scape_speak') return {};
+          if (args.action === 'inspect')
+            return {
+              job: 'bounded',
+              step: 0,
+              revision: 1,
+              chat: true,
+              instruction: 'Place one blue square at 3,3.',
+              items: [],
+              palette: [],
+            };
+          if (args.operations) committed.push(args.operations);
+          return { status: args.status ?? 'complete' };
+        },
+      },
+      fetchImpl: async (_url, init) => {
+        const body = JSON.parse(init.body);
+        requests.push(body);
+        // Model the provider's shared reasoning/completion allowance. With its
+        // default reasoning, this small budget expires before the tool is whole.
+        const reasoningTokens = body.reasoning?.effort === 'low' ? 128 : 2048;
+        const args = JSON.stringify({ operations, more: false });
+        const remaining = Math.max(0, body.max_tokens - reasoningTokens);
+        const complete = remaining >= Math.ceil(args.length / 4);
+        return Response.json({
+          choices: [
+            {
+              finish_reason: complete ? 'tool_calls' : 'length',
+              message: {
+                role: 'assistant',
+                tool_calls: [
+                  {
+                    id: 'place',
+                    function: {
+                      name: 'finish',
+                      arguments: complete ? args : args.slice(0, remaining * 4),
+                    },
+                  },
+                ],
+              },
+            },
+          ],
+        });
+      },
+    });
+    await work(true);
+    assert.deepEqual(committed, [operations], model);
+    assert.equal(requests.length, 1, 'one bounded request completes the ordinary edit');
+  }
+});
+
+test('owner placement repairs malformed, stale and BUG-586 reversed-score plans before committing', async () => {
+  for (const failure of ['output_limit', 'malformed_arguments', 'stale_scene', 'reversed_score']) {
+    const requests = [],
+      submissions = [],
+      committed = [];
+    let revision = 7;
+    const operations = [
+      {
+        op: 'place',
+        items:
+          failure === 'reversed_score'
+            ? ['C', 'E', 'G'].map((pitch, i) => ({
+                emoji: '🎹',
+                x: 3 - i,
+                y: 3,
+                conveyorEmoji: '⬅️',
+                values: { pitch, range: '4' },
+              }))
+            : [{ emoji: '🟦', x: 3, y: 3 }],
+      },
+    ];
+    const work = ownerWorkHandler({
+      config: {
+        provider: { type: 'openrouter', model: 'fixture', baseUrl: 'https://model.invalid' },
+        limits: { turnTimeoutMs: 1000, maxModelCalls: 5, maxOutputTokens: 512 },
+      },
+      budget: { calls: 0 },
+      signal: new AbortController().signal,
+      log() {},
+      tools: {
+        async call(name, args) {
+          if (name === 'scape_speak') return {};
+          if (args.action === 'inspect')
+            return {
+              job: 'placement',
+              step: 0,
+              revision,
+              chat: true,
+              instruction:
+                failure === 'reversed_score'
+                  ? 'Make a rideable three-note instrument. Starting at its east end I want C4 then E4 then G4 as the belt takes me west.'
+                  : 'Place one blue square at 3,3.',
+              items: [],
+              palette: [],
+            };
+          submissions.push(args);
+          if (failure === 'stale_scene' && submissions.length === 1) {
+            revision++;
+            throw Object.assign(new Error('The floor changed; inspect it again.'), {
+              code: 'stale_scene',
+            });
+          }
+          committed.push(args);
+          return { status: 'complete', revision: revision + 1 };
+        },
+      },
+      fetchImpl: async (_url, init) => {
+        requests.push(JSON.parse(init.body));
+        const first = requests.length === 1;
+        const proposed =
+          first && failure === 'reversed_score'
+            ? [
+                {
+                  op: 'place',
+                  items: operations[0].items.map((item, i) => ({
+                    ...item,
+                    values: operations[0].items[2 - i].values,
+                  })),
+                },
+              ]
+            : operations;
+        return Response.json({
+          choices: [
+            {
+              finish_reason: first && failure === 'output_limit' ? 'length' : 'tool_calls',
+              message: {
+                role: 'assistant',
+                tool_calls: [
+                  {
+                    id: 'place',
+                    function: {
+                      name: 'finish',
+                      arguments:
+                        first && failure === 'malformed_arguments'
+                          ? '{"operations":'
+                          : JSON.stringify({ operations: proposed, more: false }),
+                    },
+                  },
+                ],
+              },
+            },
+          ],
+        });
+      },
+    });
+    await work(true);
+    assert.equal(requests.length, 2, failure);
+    assert.equal(submissions.length, failure === 'stale_scene' ? 2 : 1, failure);
+    assert.equal(committed.length, 1, failure);
+    assert.deepEqual(committed[0].operations, operations, failure);
+    assert.equal(committed[0].revision, revision, failure);
+    assert.equal(committed[0].more, false, failure);
+  }
 });
 
 test('a designed layout and its signal connections submit in a single authority transaction', async () => {
@@ -1483,7 +1861,8 @@ test('whole-display restock changes every requested ordinary good and preserves 
   ]) {
     const calls = [];
     let outcome,
-      modelTurns = 0;
+      modelTurns = 0,
+      reviewTurns = 0;
     const work = ownerWorkHandler({
       config: {
         provider: { type: 'openrouter', model: 'fixture', baseUrl: 'https://model.invalid' },
@@ -1518,8 +1897,27 @@ test('whole-display restock changes every requested ordinary good and preserves 
           return { status: body.status ?? 'complete', revision: 8 };
         },
       },
-      fetchImpl: async () => {
-        modelTurns++;
+      fetchImpl: async (_url, init) => {
+        const request = JSON.parse(init.body);
+        const reviewing = request.tools[0].function.name === 'review_owner_request';
+        const input = JSON.parse(request.messages.at(-1).content);
+        if (reviewing) {
+          reviewTurns++;
+          assert.equal(sample, 'confirmed');
+          assert.equal(input.request, instruction);
+          assert.deepEqual(input.proposedOperations, [
+            { op: 'remove', ids: ['s0', 's2'] },
+            {
+              op: 'place',
+              items: [
+                { x: 1, y: 2, emoji: '🍊' },
+                { x: 3, y: 2, emoji: '🍊' },
+              ],
+            },
+          ]);
+          assert.equal(input.participantAfterBuild, null);
+          assert.equal(input.participantScore, null);
+        } else modelTurns++;
         return Response.json({
           choices: [
             {
@@ -1530,8 +1928,12 @@ test('whole-display restock changes every requested ordinary good and preserves 
                   {
                     id: 'decide',
                     function: {
-                      name: 'blocked',
-                      arguments: JSON.stringify({ detail: 'Please confirm the intended items.' }),
+                      name: reviewing ? 'review_owner_request' : 'blocked',
+                      arguments: JSON.stringify(
+                        reviewing
+                          ? { verdict: input.final ? 'complete' : 'valid_progress' }
+                          : { detail: 'Please confirm the intended items.' },
+                      ),
                     },
                   },
                 ],
@@ -1544,6 +1946,7 @@ test('whole-display restock changes every requested ordinary good and preserves 
     await work(true);
     if (sample === 'confirmed') {
       assert.equal(modelTurns, 0);
+      assert.equal(reviewTurns, 1);
       assert.deepEqual(calls[0].operations, [
         { op: 'remove', ids: ['1,2,🍎', '3,2,🍌'] },
         {
@@ -1562,6 +1965,7 @@ test('whole-display restock changes every requested ordinary good and preserves 
       assert.deepEqual(outcome.displays.structures[1], structures[1]);
     } else {
       assert.ok(modelTurns > 0, sample);
+      assert.equal(reviewTurns, 0, sample);
       assert.ok(
         calls.every(c => !c.operations),
         sample,

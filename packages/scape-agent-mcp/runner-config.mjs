@@ -53,6 +53,10 @@ const schema = z
       .strict()
       .optional(),
     policy: z.string().min(1).optional(),
+    models: z
+      .object({ planning: text(200).optional(), review: text(200).optional() })
+      .strict()
+      .optional(),
     decision: decisionSchema.optional(),
     logging: z
       .object({
@@ -85,9 +89,10 @@ const schema = z
         turnTimeoutMs: z.number().int().min(1000).max(300000).default(60000),
         maxToolRounds: z.number().int().min(1).max(20).default(8),
         maxOutputTokens: z.number().int().min(128).max(16384).default(2048),
+        maxReviewOutputTokens: z.number().int().min(128).max(16384).optional(),
         historyTurns: z.number().int().min(0).max(20).default(4),
         maxModelCalls: z.number().int().min(0).max(100000).default(0),
-        minTurnIntervalMs: z.number().int().min(500).max(60000).default(5000),
+        minTurnIntervalMs: z.number().int().min(500).max(60000).default(1000),
       })
       .strict()
       .prefault({}),
@@ -123,6 +128,10 @@ export function parseAgentConfig(value) {
       `Invalid scape.agent.json fields: ${parsed.error.issues.map(issue => issue.path.join('.') || 'root').join(', ')}. Check the agent configuration guide.`,
     );
   const config = parsed.data;
+  if (config.models && (config.policy || !config.provider))
+    throw new Error(
+      'Model roles require the built-in provider policy. Custom policies own their model selection.',
+    );
   if (config.decision) {
     if (config.policy || !config.behavior.enabled)
       throw new Error(

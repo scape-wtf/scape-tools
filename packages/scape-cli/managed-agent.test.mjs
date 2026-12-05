@@ -114,6 +114,37 @@ test('OpenRouter setup reuses environment credentials without saving their value
   assert.equal(disabled.decisionKey, undefined);
 });
 
+test('guided JEV setup supports continuous decisions and preserves explicit finite limits', async t => {
+  const directory = await temp(t);
+  const env = { OPENROUTER_API_KEY: 'ENV_SECRET' };
+  const base = { 'Model provider': 'openrouter', 'Tool-capable model ID': 'conversation' };
+  const profile = await configureProfile({
+    directory,
+    env,
+    ui: fakeUI({ ...base, 'Maximum decision requests per run': '0' }),
+  });
+  assert.equal(profile.config.decision.maxRequests, 0);
+  assert.equal((await readProfile(directory)).config.decision.maxRequests, 0);
+  const finite = await configureProfile({
+    directory,
+    env,
+    previous: profile,
+    ui: fakeUI({ ...base, 'Maximum decision requests per run': '17' }),
+  });
+  assert.equal(finite.config.decision.maxRequests, 17);
+  for (const invalid of ['-1', '0.5', '100001'])
+    await assert.rejects(
+      configureProfile({
+        directory,
+        env,
+        previous: finite,
+        ui: fakeUI({ ...base, 'Maximum decision requests per run': invalid }),
+      }),
+      /whole number/,
+    );
+  assert.equal((await readProfile(directory)).config.decision.maxRequests, 17);
+});
+
 test('OpenRouter decision setup preserves separate keys and custom models, and reuses the current conversation key when selected', async t => {
   const directory = await temp(t);
   const profile = await configureProfile({
@@ -864,4 +895,79 @@ test('BUG-175: private reply traces are off by default, opt in explicitly, persi
     env: {},
   });
   assert.equal(disabled.config.logging.traceReplies, false);
+});
+
+test('managed role models survive reconfiguration, can explicitly inherit, and reset with another provider', async t => {
+  const directory = await temp(t);
+  const profile = await configureProfile({
+    directory,
+    previous: { version: 1, config: config(), origin: 'https://scape.wtf' },
+    env: {},
+    ui: fakeUI({
+      'Planning model (optional)': 'planner-fixture',
+      'Review model (optional)': 'review-fixture',
+    }),
+  });
+  assert.deepEqual(profile.config.models, {
+    planning: 'planner-fixture',
+    review: 'review-fixture',
+  });
+  const retained = await configureProfile({ directory, previous: profile, env: {}, ui: fakeUI() });
+  assert.deepEqual(retained.config.models, profile.config.models);
+  const cleared = await configureProfile({
+    directory,
+    previous: retained,
+    env: {},
+    ui: fakeUI({
+      'Planning model (optional)': '',
+      'Review model (optional)': '',
+    }),
+  });
+  assert.equal(cleared.config.models, undefined);
+  const changed = await configureProfile({
+    directory,
+    previous: retained,
+    env: {},
+    ui: fakeUI({
+      'API base URL': 'http://localhost:2345/v1',
+      'Provider credentials': 'none',
+    }),
+  });
+  assert.equal(
+    changed.config.models,
+    undefined,
+    'old model IDs must not silently migrate to a different endpoint',
+  );
+  await saveProfile(directory, retained);
+  const status = fakeUI();
+  await managedAgent('status', { directory, ui: status, env: {} });
+  assert.ok(status.lines.includes('Planning  planner-fixture'));
+  assert.ok(status.lines.includes('Review  review-fixture'));
+});
+
+test('managed review output override survives profile edits and status reports effective caps', async t => {
+  const directory = await temp(t),
+    previousConfig = config();
+  previousConfig.limits.maxReviewOutputTokens = 4096;
+  const ui = fakeUI();
+  const profile = await configureProfile({
+    directory,
+    previous: { version: 1, config: previousConfig, origin: 'https://scape.wtf' },
+    env: {},
+    ui,
+  });
+  assert.equal(profile.config.limits.maxOutputTokens, 2048);
+  assert.equal(profile.config.limits.maxReviewOutputTokens, 4096);
+  assert.ok(ui.lines.includes('Output limits  2048 conversation/planning · 4096 review'));
+  await saveProfile(directory, profile);
+  const status = fakeUI();
+  await managedAgent('status', { directory, ui: status, env: {} });
+  assert.ok(status.lines.includes('Output limits  2048 conversation/planning · 4096 review'));
+  const original = await configureProfile({
+    directory,
+    previous: { version: 1, config: config(), origin: 'https://scape.wtf' },
+    env: {},
+    ui: fakeUI(),
+  });
+  assert.equal(Object.hasOwn(original.config.limits, 'maxReviewOutputTokens'), false);
 });

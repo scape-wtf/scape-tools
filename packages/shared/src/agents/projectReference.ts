@@ -16,7 +16,11 @@ interface HistoryRequest {
 }
 // Earlier briefs identify places. The current owner instruction authorizes edits.
 const continuation =
-  /\b(?:extend|expand|enlarge|resume|continue|revisit|restock|finish|carry on|keep working|add (?:onto|to)|(?:we|you) (?:built|made|created)|last (?:time|session)|yesterday|previous (?:build|project)|make .{0,45} (?:bigger|longer))\b/iu;
+  /\b(?:extend|expand|enlarge|resume|continue|revisit|restock|carry on|keep working|add (?:onto|to)|(?:we|you) (?:built|made|created)|last (?:time|session)|yesterday|previous (?:build|project)|make .{0,45} (?:bigger|longer))\b/iu;
+// "Finish" is also an ordinary material property. Only a command clause can
+// use that word to select saved work; property-preservation lists cannot.
+const finishCommand =
+  /(?:^|[.!?;]\s+|\bthen\s+)(?:(?:can|could|would|will) you\s+)?(?:please\s+)?finish\s+/iu;
 const historical =
   /\b(?:last (?:time|session|project|build)|yesterday|where we left off|previous (?:build|project)|(?:we|you) (?:built|made|created)|resume|revisit)\b/iu;
 const ignored = new Set(
@@ -31,14 +35,29 @@ const words = (text: string) =>
       .map(w => w.replace(/s$/u, '')),
   );
 
+// Only remove the configured addressee. A different name or a name-prefix
+// lookalike must not turn ordinary text into an imperative for this agent.
+function withoutKnownAddressee(text: string, agentName?: string): string {
+  const name = agentName?.replace(/ · AI$/u, '').toLowerCase();
+  const trimmed = text.trim();
+  return name &&
+    trimmed.toLowerCase().startsWith(name) &&
+    /^[,:! ]/u.test(trimmed.slice(name.length))
+    ? trimmed.slice(name.length).replace(/^[,:! ]+/u, '')
+    : trimmed;
+}
+
 export function requestedProject(
   subject: string | undefined,
   projects: ProjectDescriptor[] | undefined,
+  agentName?: string,
 ): ResolvedProject | undefined {
-  if (!Array.isArray(projects) || typeof subject !== 'string' || !continuation.test(subject))
-    return;
-  const named = subject
-    .replace(/^.*?\b(?:expand|extend|resume|continue|revisit|enlarge|finish|restock|make)\s+/iu, '')
+  if (!Array.isArray(projects) || typeof subject !== 'string') return;
+  subject = withoutKnownAddressee(subject, agentName);
+  const finishing = finishCommand.exec(subject);
+  if (!continuation.test(subject) && !finishing) return;
+  const named = (finishing ? subject.slice(finishing.index + finishing[0].length) : subject)
+    .replace(/^.*?\b(?:expand|extend|resume|continue|revisit|enlarge|restock|make)\s+/iu, '')
     .split(
       /\b(?:with|by adding|from yesterday|we built|you built|we made|last session|last time|and then)\b/iu,
     )[0];
@@ -95,13 +114,7 @@ export function historyRequest(
   agentName?: string,
 ): HistoryRequest | undefined {
   if (typeof text !== 'string') return;
-  const name = agentName?.replace(/ · AI$/u, '').toLowerCase();
-  const trimmed = text.trim();
-  const directed =
-    name && trimmed.toLowerCase().startsWith(name) && /^[,:! ]/u.test(trimmed.slice(name.length))
-      ? trimmed.slice(name.length).replace(/^[,:! ]+/u, '')
-      : trimmed;
-  const direct = directed
+  const direct = withoutKnownAddressee(text, agentName)
     .replace(/^(?:(?:can|could|would|will) you\s+)?(?:please\s+)?/iu, '')
     .replace(/[.!?\s]+$/u, '');
   if (/["“”]|\b(?:if|unless|then|and|except|only|without)\b/iu.test(direct)) return;

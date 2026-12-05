@@ -89,6 +89,63 @@ test('ordered tasks wait for confirmed arrival and interaction before expression
   assert.ok(result.steps.every(step => step.status === 'complete'));
   assert.equal(f.calls.at(-1).tool, 'scape_expression');
 });
+
+test('accepted steps pin note generation across benign speech, and deletion cancels remaining work', async () => {
+  const authority = { version: 1, notesGeneration: 4 };
+  const f = fixture({ captureAuthority: () => authority });
+  f.context.observation.ownerNotes = { generation: 4 };
+  const metadata = [];
+  const tools = {
+    async call(name, args, options) {
+      metadata.push(structuredClone(options.requestContext));
+      return f.tools.call(name, args);
+    },
+  };
+  f.queue.start(
+    [
+      { action: 'express', target: 'happy' },
+      { action: 'wait', milliseconds: 1000 },
+      { action: 'express', target: 'happy' },
+    ],
+    'p',
+  );
+  authority.notesGeneration = 5;
+  await f.queue.advance(tools);
+  assert.equal(metadata[0].notesGeneration, 4, 'admission captured an immutable private version');
+  f.context.observation.players[0].text = 'How are you?';
+  await f.queue.advance(tools);
+  assert.equal(f.queue.progress.status, 'running', 'benign speech does not cancel accepted work');
+  f.context.observation.ownerNotes = { generation: 5 };
+  assert.equal(f.queue.due(), true, 'deletion retires even a waiting step promptly');
+  const result = await f.queue.advance(tools);
+  assert.equal(result.status, 'cancelled');
+  assert.equal(result.completed, 1);
+  assert.equal(f.calls.length, 1, 'the remaining expression never dispatches');
+});
+
+test('authority rejection after a missed note invalidation cancels the queue without replay', async () => {
+  const f = fixture({ captureAuthority: () => ({ version: 1, notesGeneration: 3 }) });
+  f.context.observation.ownerNotes = { generation: 3 };
+  f.queue.start(
+    [
+      { action: 'express', target: 'happy' },
+      { action: 'express', target: 'happy' },
+    ],
+    'p',
+  );
+  let calls = 0;
+  const result = await f.queue.advance({
+    async call() {
+      calls++;
+      throw Object.assign(Error('Stale notes'), { code: 'notes_generation' });
+    },
+  });
+  assert.equal(result.status, 'cancelled');
+  assert.equal(result.completed, 0);
+  await f.queue.advance(f.tools);
+  assert.equal(calls, 1);
+  assert.equal(f.calls.length, 0);
+});
 test('failure cancels remaining steps and reports partial completion', async () => {
   const f = fixture();
   f.queue.start(
@@ -473,6 +530,7 @@ test('a learned control is inspected on arrival and cancellation and replacement
       events = [];
     const f = fixture({
       skillForChoice: () => ({ target: 'die', label: 'tap · roll', binding: 'original' }),
+      controlForChoice: () => ({ target: 'die', bindingVersion: 2, binding: 'c'.repeat(64) }),
       onSkill: e => events.push(e),
     });
     f.context.observation.scene.objects = [{ id: 'die', x: 4, y: 1, emoji: '🎲', floor: 0 }];
@@ -490,7 +548,8 @@ test('a learned control is inspected on arrival and cancellation and replacement
               label: 'tap · roll',
               choice: current,
               fields: [],
-              binding: outcome === 'replaced' ? 'replacement' : 'original',
+              bindingVersion: 2,
+              binding: (outcome === 'replaced' ? 'd' : 'c').repeat(64),
             },
           ],
         };
@@ -506,3 +565,328 @@ test('a learned control is inspected on arrival and cancellation and replacement
     assert.equal(events.length, used.length);
   }
 });
+
+test('generic queued controls require an exact unique v2 binding and preserve submitted fields', async () => {
+  for (const outcome of [
+    'fresh',
+    'missing',
+    'wrong_version',
+    'duplicate',
+    'changed_binding',
+    'cancelled',
+    'aborted',
+    'departed',
+  ]) {
+    const original = 'a'.repeat(64),
+      current = 'b'.repeat(64),
+      binding = 'c'.repeat(64);
+    const f = fixture({
+      controlForChoice: () => ({ target: 'custom', binding, bindingVersion: 2 }),
+    });
+    f.context.observation.scene.objects = [{ id: 'custom', x: 4, y: 1, emoji: '🔮', floor: 0 }];
+    const controller = new AbortController();
+    f.context.signal = controller.signal;
+    const calls = [];
+    const tools = {
+      call: async (name, args) => {
+        calls.push({ name, args });
+        if (name !== 'scape_inspect_gizmo') return f.tools.call(name, args);
+        if (outcome === 'cancelled') f.queue.cancel();
+        if (outcome === 'aborted') controller.abort();
+        if (outcome === 'departed') f.context.observation.players = [];
+        const offer = {
+          choice: current,
+          label: 'Label is not an identity',
+          binding,
+          bindingVersion: 2,
+          fields: [{ id: 'value', kind: 'number' }],
+          confirm: 'Confirm',
+        };
+        if (outcome === 'missing') delete offer.binding;
+        if (outcome === 'wrong_version') offer.bindingVersion = 1;
+        if (outcome === 'changed_binding') offer.binding = 'd'.repeat(64);
+        return { choices: outcome === 'duplicate' ? [offer, { ...offer }] : [offer] };
+      },
+    };
+    f.queue.start(
+      [
+        {
+          action: 'use',
+          target: 'custom',
+          choice: original,
+          values: { value: 2 },
+          confirmed: true,
+        },
+      ],
+      'p',
+    );
+    await f.queue.advance(tools);
+    f.arrive();
+    const result = await f.queue.advance(tools);
+    const uses = calls.filter(call => call.name === 'scape_use_gizmo');
+    assert.equal(uses.length, outcome === 'fresh' ? 1 : 0, outcome);
+    if (uses.length) {
+      assert.deepEqual(uses[0].args, {
+        target: 'custom',
+        choice: current,
+        values: { value: 2 },
+        confirmed: true,
+      });
+      assert.equal(result.status, 'complete');
+      assert.equal(
+        Object.hasOwn(result.steps[0], 'control'),
+        false,
+        'private refresh metadata does not enter task history',
+      );
+    }
+  }
+});
+
+test('unversioned and older authority bindings never renew a queued token', async () => {
+  for (const bindingVersion of [undefined, 1, 3]) {
+    const original = 'a'.repeat(64);
+    const f = fixture({
+      controlForChoice: () => ({ target: 'custom', bindingVersion, binding: 'c'.repeat(64) }),
+      skillForChoice: () => ({
+        target: 'custom',
+        label: 'Old allowlisted label',
+        binding: 'c'.repeat(64),
+      }),
+    });
+    f.context.observation.scene.objects = [{ id: 'custom', x: 4, y: 1, emoji: '🔮', floor: 0 }];
+    let uses = 0;
+    const tools = {
+      call: async (name, args) => {
+        assert.notEqual(name, 'scape_inspect_gizmo', 'older bindings cannot silently refresh');
+        if (name === 'scape_use_gizmo') {
+          uses++;
+          assert.equal(
+            args.choice,
+            original,
+            'only the unchanged original token may reach authority',
+          );
+          throw Object.assign(new Error('The original token is stale.'), { code: 'stale_target' });
+        }
+        return f.tools.call(name, args);
+      },
+    };
+    f.queue.start([{ action: 'use', target: 'custom', choice: original }], 'p');
+    await f.queue.advance(tools);
+    f.arrive();
+    const result = await f.queue.advance(tools);
+    assert.equal(uses, 1);
+    assert.equal(result.status, 'failed');
+    assert.equal(result.steps[0].error, 'stale_target');
+  }
+});
+
+for (const status of ['blocked', 'lost', 'stopped', 'timed_out']) {
+  test(`BUG-584: an acknowledged approach reports ${status} without waiting out its deadline`, async () => {
+    const f = fixture();
+    f.queue.start(
+      [
+        { action: 'approach', target: 'p' },
+        { action: 'express', target: 'happy' },
+      ],
+      'p',
+    );
+    await f.queue.advance(f.tools);
+    f.context.observation.pursuit = { id: 'move', player: 'p', mode: 'approach', status };
+    const result = await f.queue.advance(f.tools);
+    assert.equal(result?.status, 'failed');
+    assert.equal(
+      f.calls.some(c => c.tool === 'scape_expression'),
+      false,
+    );
+  });
+}
+
+test('BUG-584: an older pursuit failure cannot fail the current approach operation', async () => {
+  const f = fixture();
+  f.context.observation.pursuit = { id: 'old', player: 'p', mode: 'approach', status: 'blocked' };
+  f.queue.start([{ action: 'approach', target: 'p' }], 'p');
+  assert.equal(await f.queue.advance(f.tools), undefined);
+  assert.equal(f.queue.busy, true);
+  f.context.observation.pursuit = { id: 'move', player: 'p', mode: 'approach', status: 'moving' };
+  assert.equal(await f.queue.advance(f.tools), undefined);
+  f.context.observation.self.y = 3;
+  f.context.observation.pursuit.status = 'arrived';
+  assert.equal((await f.queue.advance(f.tools)).status, 'complete');
+});
+
+test('BUG-590: stop waits for authority acknowledgement before starting persistent follow', async () => {
+  const f = fixture();
+  let release;
+  const receipt = new Promise(resolve => {
+    release = resolve;
+  });
+  const called = f.tools.call;
+  f.tools.call = async (tool, args) => {
+    await called(tool, args);
+    return tool === 'scape_stop' ? receipt : { operationId: 'follow-current' };
+  };
+  f.context.observation.pursuit = { id: 'old', player: 'p', mode: 'follow', status: 'moving' };
+  f.queue.start([{ action: 'stop' }, { action: 'follow', target: 'p' }], 'p');
+  const stopping = f.queue.advance(f.tools);
+  await new Promise(setImmediate);
+  assert.deepEqual(
+    f.calls.map(c => c.tool),
+    ['scape_stop'],
+  );
+  assert.equal(f.queue.progress.completed, 0);
+  release({ ok: true });
+  await stopping;
+  assert.equal(f.queue.progress.completed, 1);
+  assert.equal(await f.queue.advance(f.tools), undefined);
+  assert.deepEqual(
+    f.calls.map(c => c.tool),
+    ['scape_stop', 'scape_follow'],
+  );
+  f.context.observation.pursuit = {
+    id: 'follow-current',
+    player: 'p',
+    mode: 'follow',
+    status: 'moving',
+  };
+  assert.equal(await f.queue.advance(f.tools), undefined);
+  f.context.observation.self.y = 3;
+  f.context.observation.pursuit.status = 'holding';
+  const result = await f.queue.advance(f.tools);
+  assert.equal(result.status, 'complete');
+  assert.deepEqual(
+    result.steps.map(step => step.action),
+    ['stop', 'follow'],
+  );
+  assert.equal(f.context.observation.pursuit.status, 'holding');
+  assert.equal(f.calls.filter(c => c.tool === 'scape_stop').length, 1);
+});
+
+for (const mismatch of ['operation', 'mode', 'player', 'distance', 'floor']) {
+  test(`BUG-590: follow cannot complete from an unrelated or unconfirmed holding snapshot (${mismatch})`, async () => {
+    const f = fixture();
+    f.context.observation.self.y = 3;
+    f.context.observation.pursuit = { id: 'old', player: 'p', mode: 'follow', status: 'holding' };
+    f.queue.start([{ action: 'follow', target: 'p' }], 'p');
+    assert.equal(await f.queue.advance(f.tools), undefined);
+    f.context.observation.pursuit = { id: 'move', player: 'p', mode: 'follow', status: 'holding' };
+    if (mismatch === 'operation') f.context.observation.pursuit.id = 'old';
+    if (mismatch === 'mode') f.context.observation.pursuit.mode = 'approach';
+    if (mismatch === 'player') f.context.observation.pursuit.player = 'someone-else';
+    if (mismatch === 'distance') f.context.observation.self.y = 1;
+    if (mismatch === 'floor') f.context.observation.self.floor = 1;
+    const result = await f.queue.advance(f.tools);
+    assert.notEqual(result?.status, 'complete');
+    assert.equal(
+      f.calls.some(c => c.tool === 'scape_stop'),
+      false,
+    );
+  });
+}
+
+for (const status of ['blocked', 'lost', 'stopped', 'timed_out']) {
+  test(`BUG-590: follow reports its own ${status} outcome and retires remaining steps`, async () => {
+    const f = fixture();
+    f.queue.start(
+      [
+        { action: 'follow', target: 'p' },
+        { action: 'express', target: 'happy' },
+      ],
+      'p',
+    );
+    await f.queue.advance(f.tools);
+    f.context.observation.pursuit = { id: 'move', player: 'p', mode: 'follow', status };
+    const result = await f.queue.advance(f.tools);
+    assert.equal(result?.status, 'failed');
+    assert.equal(
+      result?.steps[0].error,
+      status === 'lost' ? 'target_unavailable' : 'target_unreachable',
+    );
+    assert.equal(
+      f.calls.some(c => c.tool === 'scape_expression'),
+      false,
+    );
+  });
+}
+
+test('BUG-590: a superseding pursuit survives failure of the previous follow task', async () => {
+  const f = fixture();
+  f.queue.start([{ action: 'follow', target: 'p' }], 'p');
+  await f.queue.advance(f.tools);
+  f.context.observation.pursuit = { id: 'newer', player: 'p', mode: 'follow', status: 'moving' };
+  assert.equal((await f.queue.advance(f.tools))?.status, 'failed');
+  assert.equal(
+    f.calls.some(c => c.tool === 'scape_stop'),
+    false,
+  );
+});
+
+test('BUG-590: follow acquisition has a bounded deadline and only stops its own active pursuit', async () => {
+  const f = fixture();
+  f.queue.start([{ action: 'follow', target: 'p' }], 'p');
+  await f.queue.advance(f.tools);
+  f.context.observation.pursuit = { id: 'move', player: 'p', mode: 'follow', status: 'moving' };
+  f.advance(45000);
+  assert.equal((await f.queue.advance(f.tools))?.status, 'failed');
+  assert.equal(f.calls.at(-1).tool, 'scape_stop');
+});
+
+for (const action of ['stop', 'follow']) {
+  test(`BUG-590: cancellation while ${action} awaits acknowledgement cannot complete or restart a plan`, async () => {
+    const f = fixture();
+    let release;
+    const held = new Promise(resolve => {
+      release = resolve;
+    });
+    const step = action === 'stop' ? { action } : { action, target: 'p' };
+    f.queue.start([step, { action: 'express', target: 'happy' }], 'p');
+    const pending = f.queue.advance({ call: () => held });
+    f.queue.cancel();
+    release({ ok: true, operationId: 'old' });
+    assert.equal(await pending, undefined);
+    assert.equal(f.queue.busy, false);
+    assert.equal(f.calls.length, 0);
+  });
+}
+
+test('BUG-590: a rejected stop receipt cannot start the following step', async () => {
+  const f = fixture();
+  f.queue.start([{ action: 'stop' }, { action: 'follow', target: 'p' }], 'p');
+  const result = await f.queue.advance({ call: async () => ({ ok: false }) });
+  assert.equal(result?.status, 'failed');
+  assert.equal(result?.completed, 0);
+  assert.equal(f.calls.length, 0);
+});
+
+for (const state of ['old arrival', 'superseding follow', 'wrong mode']) {
+  test(`BUG-584: approach cannot stop an unrelated pursuit from nearby coordinates (${state})`, async () => {
+    const f = fixture();
+    f.context.observation.self.y = 3;
+    f.context.observation.pursuit = { id: 'old', player: 'p', mode: 'approach', status: 'arrived' };
+    f.queue.start([{ action: 'approach', target: 'p' }], 'p');
+    assert.equal(await f.queue.advance(f.tools), undefined);
+    if (state === 'superseding follow') {
+      f.context.observation.pursuit = {
+        id: 'newer',
+        player: 'p',
+        mode: 'follow',
+        status: 'holding',
+      };
+      assert.equal((await f.queue.advance(f.tools))?.status, 'failed');
+    } else if (state === 'wrong mode') {
+      f.context.observation.pursuit = {
+        id: 'move',
+        player: 'p',
+        mode: 'follow',
+        status: 'holding',
+      };
+      assert.equal((await f.queue.advance(f.tools))?.status, 'failed');
+    } else {
+      assert.equal(await f.queue.advance(f.tools), undefined);
+      assert.equal(f.queue.busy, true);
+    }
+    assert.equal(
+      f.calls.some(call => call.tool === 'scape_stop'),
+      false,
+    );
+  });
+}

@@ -1,26 +1,36 @@
+import { sanitizeModelUsage } from './model-usage.mjs';
 // Diagnostics are metadata, never serialized request/response objects or arbitrary errors.
 const events = new Set([
   'runtime',
   'world_work',
   'world_work_plan',
+  'world_work_review',
+  'world_work_design_review',
   'conversation_request',
   'decision_request',
   'decision_skip',
   'reply_latency',
   'reply_review',
+  'task_review',
   'reply_adjudication',
   'reply_correction',
   'reply_fallback',
   'tool_call',
   'turn',
   'social_decision',
+  'request_scope',
+  'task_defer',
 ]);
 const labels = {
   phase: ['start', 'complete', 'failed', 'cancelled', 'stopped'],
   purpose: [
     'build',
+    'design_review',
     'participant_follow_up',
     'conversation',
+    'social_routing',
+    'task_planning',
+    'task_review',
     'suggestions',
     'current_activity',
     'reply_review',
@@ -32,6 +42,24 @@ const labels = {
     'handbook',
   ],
   source: ['decision', 'conversation'],
+  actionScope: ['single', 'sequence', 'conversation'],
+  routing: ['capabilities'],
+  sceneryIntent: ['edit', 'other'],
+  modelRole: ['conversation', 'planning', 'review', 'decision'],
+  provider: [
+    'openai',
+    'openrouter',
+    'anthropic',
+    'xai',
+    'gemini',
+    'ollama',
+    'lmstudio',
+    'openai-compatible',
+    'typesafe',
+    'cloudflare',
+    'system-one',
+    'custom',
+  ],
   outcome: [
     'accepted',
     'rejected',
@@ -41,8 +69,24 @@ const labels = {
     'success',
     'failed',
     'skipped',
+    'deferred',
+  ],
+  verdict: [
+    'complete',
+    'valid_progress',
+    'missing_edits',
+    'missing_continuation',
+    'constraint_violation',
+    'unsupported_addition',
+    'insufficient_evidence',
   ],
   reason: [
+    'outcome_receipt_changed',
+    'outcome_identity_changed',
+    'outcome_request_changed',
+    'outcome_session_changed',
+    'outcome_floor_changed',
+    'outcome_review_scene_changed',
     'reply_already_published',
     'context_limit',
     'unsupported_claims',
@@ -56,6 +100,15 @@ const labels = {
     'player_paused',
     'movement_paused',
     'task_pending',
+    'task_plan_mismatch',
+    'complete',
+    'native_complete',
+    'missing_steps',
+    'wrong_order',
+    'wrong_target',
+    'unsupported_steps',
+    'routing_timeout',
+    'invalid_routing',
     'task_planning_required',
     'invalid_target',
     'invalid_edit',
@@ -71,6 +124,11 @@ const labels = {
     'suspended',
     'budget_exhausted',
     'cancelled',
+    'unsupported',
+    'clarification',
+    'failed_prerequisite',
+    'uninspected_target',
+    'undiscovered_mechanics',
     'provider_http_error',
     'request_timeout',
     'turn_timeout',
@@ -108,6 +166,8 @@ const labels = {
     'edit',
     'visit',
     'interact',
+    'gizmo',
+    'express',
     'perform',
   ],
   activity: ['greet', 'explore', 'stay'],
@@ -151,6 +211,10 @@ const labels = {
     'blocked',
   ],
 };
+labels.classifiedAction = labels.action;
+labels.classifiedScope = labels.actionScope;
+labels.classifiedSceneryIntent = labels.sceneryIntent;
+const probabilities = new Set(['actionConfidence', 'scopeConfidence', 'sceneryConfidence']);
 const numbers = new Set([
   'turn',
   'request',
@@ -173,7 +237,18 @@ const numbers = new Set([
   'threshold',
   'inputBytes',
 ]);
-const booleans = new Set(['grounded', 'relevant']);
+const booleans = new Set([
+  'grounded',
+  'relevant',
+  'settled',
+  'editRequestPresent',
+  'worldEditor',
+  'worldWorkPending',
+  'canPlace',
+  'afterBuild',
+  'uncertain',
+  'queued',
+]);
 
 export function createRuntimeLogger(logging, log = () => {}, onEvent = () => {}) {
   return (event, fields = {}) => {
@@ -181,8 +256,33 @@ export function createRuntimeLogger(logging, log = () => {}, onEvent = () => {})
     const safe = [];
     const metadata = {};
     for (const [key, value] of Object.entries(fields)) {
+      if (key === 'verdict' && event !== 'world_work_review') continue;
+      if (key === 'usage') {
+        const usage = sanitizeModelUsage(value);
+        if (usage) {
+          metadata.usage = usage;
+          safe.push(`usage=${JSON.stringify(usage)}`);
+        }
+        continue;
+      }
+      if (
+        key === 'model' &&
+        typeof value === 'string' &&
+        value.length > 0 &&
+        value.length <= 200 &&
+        /^[a-zA-Z0-9][a-zA-Z0-9._:/@+-]*$/.test(value)
+      ) {
+        metadata.model = value;
+        safe.push(`model=${value}`);
+        continue;
+      }
       if (
         (Object.hasOwn(labels, key) && labels[key].includes(value)) ||
+        (probabilities.has(key) &&
+          typeof value === 'number' &&
+          Number.isFinite(value) &&
+          value >= 0 &&
+          value <= 1) ||
         (numbers.has(key) && typeof value === 'number' && Number.isFinite(value) && value >= 0) ||
         (booleans.has(key) && typeof value === 'boolean')
       ) {

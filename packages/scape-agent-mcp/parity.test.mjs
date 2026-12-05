@@ -50,7 +50,12 @@ function decision(action = 'reply', extra = {}) {
     },
   };
 }
-function fixture({ policy = { async onTurn() {} }, client, behavior = {} } = {}) {
+function fixture({
+  policy = { async onTurn() {} },
+  client,
+  behavior = {},
+  publishedSpeech = false,
+} = {}) {
   let time = 100000,
     state = initial();
   const calls = [];
@@ -68,6 +73,13 @@ function fixture({ policy = { async onTurn() {} }, client, behavior = {} } = {})
     tools: {
       async call(name, args) {
         calls.push({ name, args });
+        if (publishedSpeech && name === 'scape_speak')
+          state = {
+            ...state,
+            revision: state.revision + 1,
+            self: { ...state.self, text: args.text },
+          };
+        if (publishedSpeech && name === 'scape_observe') return structuredClone(state);
         return { ok: true, operationId: 'move' };
       },
     },
@@ -300,9 +312,10 @@ test('independent exploration uses an available feature after arriving', async (
   assert.ok(f.calls.some(c => c.name === 'scape_interact'));
 });
 
-test('queued visitors get one reply each after the reading window, without duplicates', async () => {
+test('queued visitors get one prompt reply each with authority renewal and no duplicates', async () => {
   const heard = [];
   const f = fixture({
+    publishedSpeech: true,
     client: decision(),
     policy: {
       async onTurn(t, c) {
@@ -320,11 +333,12 @@ test('queued visitors get one reply each after the reading window, without dupli
   await new Promise(setImmediate);
   assert.deepEqual(heard, ['alice', 'bob']);
   const greetings = () => f.calls.filter(c => c.name === 'scape_speak' && c.args.text === 'Hello');
-  assert.equal(greetings().length, 1);
-  f.advance(5000);
-  f.agent.tick();
+  assert.equal(greetings().length, 2, 'new visitor speech does not wait for the old bubble');
   await second;
-  assert.equal(greetings().length, 2);
+  assert.ok(
+    f.calls.some(call => call.name === 'scape_observe'),
+    'the repeated reply confirms actual blank publication',
+  );
   await f.turn();
   assert.deepEqual(heard, ['alice', 'bob']);
 });

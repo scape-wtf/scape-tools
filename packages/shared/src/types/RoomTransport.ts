@@ -1,5 +1,13 @@
 /** Cloudflare room wire contract. Capacity is a service ceiling, not the shipping room limit. */
 export const ROOM_PROTOCOL = 1;
+/** Each state frame must advertise support; an old Worker may retain stale JSON fields. */
+export const SPEECH_OCCURRENCE_VERSION = 1;
+export function isSpeechOccurrence(value: unknown): value is string {
+  return (
+    typeof value === 'string' &&
+    /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(value)
+  );
+}
 /** Wire safety bound; conversational brevity is a soft model instruction. */
 export const MAX_STATUS_TEXT_LENGTH = 320;
 export const CAPACITY = 100;
@@ -111,6 +119,10 @@ export interface Player {
   profileRevision?: number;
   activity?: string;
   typingText?: string;
+  /** Opaque room-authority occurrence; trusted only with negotiated per-frame support. */
+  speechOccurrence?: string;
+  /** Authenticated room visit; a changed visit retires drafts without replaying its old bubble. */
+  speechVisit?: string;
   voiceOn?: boolean;
   teleported?: boolean;
 }
@@ -126,14 +138,16 @@ export type RoomMessage =
       revision: number;
       players: Player[];
       agentActivity?: true;
+      speechOccurrences?: 1;
       soundboardUnknownIds?: 'ignore';
       floors?: true;
       observer?: true;
       away?: true;
     }
-  | { type: 'snapshot'; revision: number; players: Player[] }
+  | { type: 'snapshot'; revision: number; players: Player[]; speechOccurrences?: 1 }
   | {
       type: 'delta';
+      speechOccurrences?: 1;
       revision: number;
       players: Player[];
       removed: string[];

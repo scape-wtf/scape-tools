@@ -41,7 +41,7 @@ export const decisionSchema = z
       .optional(),
     adapter: z.string().min(1).max(4096).optional(),
     timeoutMs: z.number().int().min(250).max(30000).default(5000),
-    maxRequests: z.number().int().min(1).max(100000).default(500),
+    maxRequests: z.number().int().min(0).max(100000).default(500),
     minIntervalMs: z.number().int().min(250).max(60000).default(1000),
   })
   .strict();

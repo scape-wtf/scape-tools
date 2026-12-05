@@ -12,7 +12,7 @@
   },
   "devDependencies": {
     "typescript": "^5.3.0",
-    "@scape-wtf/cli": "0.1.13"
+    "@scape-wtf/cli": "0.1.14"
   },
   "scape": {
     "entry": "src/project.ts"

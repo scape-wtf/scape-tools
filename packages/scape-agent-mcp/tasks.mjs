@@ -1,4 +1,4 @@
-import { verifiedChoice } from './verified-skills.mjs';
+import { createHash } from 'node:crypto';
 import { AGENT_BUILDING_ENABLED } from './contracts.mjs';
 import { isConveyor } from './world-goals.mjs';
 import { compileTask, invalidPlan, MAX_TASK_STEPS, taskStepSchema } from './task-plans.mjs';
@@ -51,7 +51,7 @@ export function pianoTaskTool(pitches, request) {
 const creativeTaskTool = {
   name: 'agent_task',
   description:
-    'Queue a complete creative or physical plan requested by the current speaker. For mazes, prefer action maze with odd width/height and an emoji (default 🧱); omit x/y to find nearby empty space automatically. It generates connected paths and entrance/exit. Build other large structures with compact tile-map rows and a palette; palette entries can configure piano notes or other objects. place adds one configured tile; use/visit/approach/express perform observed actions; wait adds a rest. Queue all work, not just one sample object. Up to 4096 expanded steps run over time without further model calls, paced to current limits. Progress is retained in this connection; stops, departure and reconnect cancel unfinished work. Acceptance is not completion.',
+    'Queue a complete creative or physical plan requested by the current speaker. For mazes, prefer action maze with odd width/height and an emoji (default 🧱); omit x/y to find nearby empty space automatically. It generates connected paths and entrance/exit. Build other large structures with compact tile-map rows and a palette; palette entries can configure piano notes or other objects. place adds one configured tile; use/visit/approach/follow/stop/express perform observed actions; wait adds a rest. Follow reaches the player, then keeps following after its step completes. Stop waits for movement cancellation before the next step. Queue all work, not just one sample object. Up to 4096 expanded steps run over time without further model calls, paced to current limits. Progress is retained in this connection; cancellation, departure and reconnect cancel unfinished work. Acceptance is not completion.',
   inputSchema: {
     type: 'object',
     additionalProperties: false,
@@ -68,7 +68,7 @@ export const taskTool = AGENT_BUILDING_ENABLED
   : {
       name: 'agent_task',
       description:
-        'Queue a whole performance or sequence. For songs submit action melody with an ordered notes array using observed piano pitches; compose the notes yourself for an original tune. To add a rest between phrases insert a wait step. Other steps visit or use objects, approach players or express. Acceptance is not completion. Use the owner chat editing tool for scenery changes.',
+        'Queue a whole performance or sequence. For songs submit action melody with an ordered notes array using observed piano pitches; compose the notes yourself for an original tune. To add a rest between phrases insert a wait step. Other steps visit or use objects, approach or follow players, stop movement or express. Follow reaches the player, then keeps following after its step completes. Stop waits for movement cancellation before the next step. Acceptance is not completion. Use the owner chat editing tool for scenery changes.',
       inputSchema: {
         type: 'object',
         additionalProperties: false,
@@ -86,7 +86,7 @@ export const taskTool = AGENT_BUILDING_ENABLED
               properties: {
                 action: {
                   type: 'string',
-                  enum: ['visit', 'use', 'approach', 'express', 'wait', 'melody'],
+                  enum: ['visit', 'use', 'approach', 'follow', 'stop', 'express', 'wait', 'melody'],
                 },
                 notes: taskStepSchema.properties.notes,
                 target: taskStepSchema.properties.target,
@@ -122,15 +122,61 @@ export function createTaskQueue({
   context,
   goals,
   call,
+  controlForChoice,
   skillForChoice,
   onSkill,
   now = Date.now,
   onChange = () => {},
+  captureAuthority,
 }) {
   let taskActivity;
   let active,
     serial = 0;
   const history = [];
+  let evidenceClosed = false;
+  // This queue owns both execution and its session-local receipts. The display
+  // projection and conversation history are not sources of completion evidence.
+  const scopeFor = (player, state = context.observation) => {
+    const person = (state.roster ?? state.players)?.find(p => p.id === player);
+    if (
+      evidenceClosed ||
+      context.signal.aborted ||
+      (state.status !== undefined && state.status !== 'connected') ||
+      (state.room !== undefined &&
+        (typeof state.room !== 'string' || !state.room || state.room.length > 256)) ||
+      (person?.encounterKey !== undefined &&
+        (typeof person.encounterKey !== 'string' ||
+          !person.encounterKey ||
+          person.encounterKey.length > 256)) ||
+      typeof state.sessionId !== 'string' ||
+      state.sessionId.length > 256 ||
+      !state.sessionId ||
+      typeof state.self?.id !== 'string' ||
+      state.self.id.length > 256 ||
+      !state.self.id ||
+      !Number.isSafeInteger(state.self.floor) ||
+      !person ||
+      !Number.isSafeInteger(person.floor) ||
+      typeof player !== 'string' ||
+      player.length > 256
+    )
+      return;
+    return {
+      session: state.sessionId,
+      ...(state.room !== undefined ? { room: state.room } : {}),
+      agent: state.self.id,
+      floor: state.self.floor,
+      player,
+      participantFloor: person.floor,
+      encounter: person.encounterKey ?? null,
+    };
+  };
+  const sameScope = (a, b) => !!a && !!b && JSON.stringify(a) === JSON.stringify(b);
+  const retireEvidence = (state = context.observation) => {
+    for (const task of history)
+      if (!sameScope(task.evidenceScope, scopeFor(task.player, state))) task.evidenceRetired = true;
+  };
+
   const publish = () => {
     try {
       onChange(
@@ -174,6 +220,7 @@ export function createTaskQueue({
     publish();
     return {
       type: 'task_result',
+      task: task.id,
       player: task.player,
       request: task.request,
       status,
@@ -182,11 +229,79 @@ export function createTaskQueue({
       steps: (task.steps.length <= 16
         ? task.steps
         : task.steps.slice(Math.max(0, task.index - 8), task.index + 8)
-      ).map(({ skill: _skill, ...step }) => step),
+      ).map(({ skill: _skill, control: _control, ...step }) => step),
       ...(task.steps.length > 16 ? { truncated: true } : {}),
     };
   };
   return {
+    dispose() {
+      evidenceClosed = true;
+      for (const task of history) task.evidenceRetired = true;
+    },
+    observe(state) {
+      if (evidenceClosed) return;
+      retireEvidence(state);
+    },
+    executionFacts(player, currentTask) {
+      if (evidenceClosed) return;
+      retireEvidence();
+      const scope = scopeFor(player);
+      if (!scope) return;
+      const eligible = history.filter(
+        task =>
+          !task.evidenceRetired &&
+          sameScope(task.evidenceScope, scope) &&
+          ['complete', 'failed', 'cancelled'].includes(task.status) &&
+          task.steps.some(step => step.status === 'complete'),
+      );
+      const current = eligible.find(task => task.id === currentTask);
+      const selected = [
+        ...(current ? [current] : []),
+        ...eligible.filter(task => task !== current).slice(0, 2),
+      ];
+      const facts = {
+        version: 1,
+        scope: {
+          session: scope.session,
+          ...(scope.room !== undefined ? { room: scope.room } : {}),
+          agent: scope.agent,
+          floor: scope.floor,
+          player,
+        },
+        tasks: [],
+        omittedTasks: eligible.length,
+      };
+      for (const task of selected) {
+        const completed = task.steps.flatMap((step, index) =>
+          step.status === 'complete'
+            ? [
+                {
+                  index,
+                  action: step.action,
+                  ...(step.target ? { target: step.target } : {}),
+                  ...(step.effect ? { effect: structuredClone(step.effect) } : {}),
+                },
+              ]
+            : [],
+        );
+        const receipt = {
+          task: task.id,
+          requestDigest: createHash('sha256').update(task.request).digest('hex'),
+          status: task.status,
+          completed: task.index,
+          total: task.steps.length,
+          steps: completed.slice(0, 16),
+          omittedCompletedSteps: Math.max(0, completed.length - 16),
+        };
+        facts.tasks.push(receipt);
+        if (Buffer.byteLength(JSON.stringify(facts), 'utf8') > 8192) {
+          facts.tasks.pop();
+          continue;
+        }
+        facts.omittedTasks--;
+      }
+      return facts;
+    },
     get progress() {
       return active
         ? {
@@ -202,7 +317,12 @@ export function createTaskQueue({
       return !!active;
     },
     due() {
-      return !!active && now() >= active.nextAt;
+      return (
+        !!active &&
+        (now() >= active.nextAt ||
+          (!!active.authority &&
+            context.observation.ownerNotes?.generation !== active.authority.notesGeneration))
+      );
     },
     get player() {
       return active?.player;
@@ -211,6 +331,7 @@ export function createTaskQueue({
       return finish('cancelled');
     },
     start(steps, player, catalog, requestedNotes) {
+      retireEvidence();
       const state = context.observation;
       const speaker = state.players.find(p => p.id === player);
       if (!player || !speaker) throw invalid();
@@ -254,8 +375,11 @@ export function createTaskQueue({
           { code: 'task_pending' },
         );
       goals.clear();
+      const authority = captureAuthority?.();
       active = {
+        authority: authority && structuredClone(authority),
         id: ++serial,
+        evidenceScope: scopeFor(player),
         player,
         request,
         status: 'running',
@@ -268,17 +392,26 @@ export function createTaskQueue({
               : person?.name ||
                   (step.action === 'place'
                     ? `${step.emoji} at ${step.x},${step.y}`
-                    : step.action === 'wait'
-                      ? `Rest ${step.milliseconds}ms`
-                      : step.target),
+                    : step.action === 'stop'
+                      ? 'Stop moving'
+                      : step.action === 'wait'
+                        ? `Rest ${step.milliseconds}ms`
+                        : step.target),
           ).slice(0, 120);
           const skill =
             step.choice &&
             !step.confirmed &&
             !Object.keys(step.values ?? {}).length &&
             skillForChoice?.(step.choice);
+          const control = step.choice && controlForChoice?.(step.choice);
           return {
             ...step,
+            ...(control &&
+            control.target === step.target &&
+            control.bindingVersion === 2 &&
+            /^[a-f0-9]{64}$/u.test(control.binding ?? '')
+              ? { control: { ...control } }
+              : {}),
             ...(skill && skill.target === step.target ? { skill } : {}),
             label,
             status: 'pending',
@@ -302,8 +435,22 @@ export function createTaskQueue({
       return { accepted: true, task: active.id, status: 'queued', steps: steps.length };
     },
     async advance(tools) {
+      retireEvidence();
       const task = active;
-      if (!task || now() < task.nextAt) return;
+      if (!task) return;
+      if (
+        task.authority &&
+        context.observation.ownerNotes?.generation !== task.authority.notesGeneration
+      )
+        return finish('cancelled', 'notes_generation');
+      if (now() < task.nextAt) return;
+      if (task.authority) {
+        const base = tools;
+        tools = {
+          call: (name, args, options = {}) =>
+            base.call(name, args, { ...options, requestContext: task.authority }),
+        };
+      }
       if (
         !(context.observation.roster ?? context.observation.players).some(p => p.id === task.player)
       )
@@ -346,9 +493,18 @@ export function createTaskQueue({
           } else if (step.action === 'express') {
             await call('scape_expression', { expression: step.target }, tools);
             task.nextAt = now() + 1100;
-          } else if (step.action === 'approach')
-            await call('scape_approach', { player: step.target }, tools);
-          else
+          } else if (['approach', 'follow'].includes(step.action)) {
+            step.previousPursuit = context.observation.pursuit?.id;
+            const result = await call(`scape_${step.action}`, { player: step.target }, tools);
+            step.operationId = result?.operationId;
+            if (step.action === 'follow' && !step.operationId)
+              throw Object.assign(new Error(), { code: 'target_unreachable' });
+          } else if (step.action === 'stop') {
+            // The authority retires movement and pursuit before returning this receipt.
+            const result = await call('scape_stop', {}, tools);
+            if (result?.ok !== true)
+              throw Object.assign(new Error(), { code: 'target_unreachable' });
+          } else
             await goals.start(
               step.target,
               step.action === 'use' && !step.choice,
@@ -360,12 +516,58 @@ export function createTaskQueue({
             throw Object.assign(new Error(), { code: 'target_unreachable' });
         }
         // Cancellation can arrive while a tool is pending. Never advance its old plan.
-        if (active !== task) return;
+        if (active !== task || context.signal.aborted) return;
         const state = context.observation;
-        if (step.action === 'approach') {
+        if (step.action === 'follow') {
           const target = (state.roster ?? state.players).find(p => p.id === step.target);
           if (!target) throw Object.assign(new Error(), { code: 'target_unavailable' });
+          const pursuit = state.pursuit;
+          const ownPursuit = pursuit?.id === step.operationId;
+          if (ownPursuit) step.previousPursuit = undefined;
           if (
+            now() >= step.expiresAt ||
+            (pursuit && !ownPursuit && pursuit.id !== step.previousPursuit) ||
+            (ownPursuit &&
+              (pursuit.player !== step.target ||
+                pursuit.mode !== 'follow' ||
+                ['blocked', 'lost', 'stopped', 'timed_out'].includes(pursuit.status)))
+          )
+            throw Object.assign(new Error(), {
+              code:
+                ownPursuit && pursuit.status === 'lost'
+                  ? 'target_unavailable'
+                  : 'target_unreachable',
+            });
+          if (
+            !ownPursuit ||
+            pursuit.status !== 'holding' ||
+            state.self?.floor !== target.floor ||
+            Math.abs(state.self.x - target.x) + Math.abs(state.self.y - target.y) > 2
+          )
+            return;
+          // Holding completes this step, while server-owned following stays active.
+        } else if (step.action === 'approach') {
+          const target = (state.roster ?? state.players).find(p => p.id === step.target);
+          if (!target) throw Object.assign(new Error(), { code: 'target_unavailable' });
+          const pursuit = state.pursuit;
+          const ownPursuit = !!step.operationId && pursuit?.id === step.operationId;
+          if (ownPursuit) step.previousPursuit = undefined;
+          if (
+            step.operationId &&
+            ((pursuit && !ownPursuit && pursuit.id !== step.previousPursuit) ||
+              (ownPursuit && (pursuit.player !== step.target || pursuit.mode !== 'approach')))
+          )
+            throw Object.assign(new Error(), { code: 'target_unreachable' });
+          if (
+            pursuit?.player === step.target &&
+            pursuit.id === step.operationId &&
+            ['blocked', 'lost', 'stopped', 'timed_out'].includes(pursuit.status)
+          )
+            throw Object.assign(new Error(), {
+              code: pursuit.status === 'lost' ? 'target_unavailable' : 'target_unreachable',
+            });
+          if (
+            (step.operationId && (!ownPursuit || pursuit.status !== 'arrived')) ||
             state.self?.floor !== target.floor ||
             Math.abs(state.self.x - target.x) + Math.abs(state.self.y - target.y) > 2 ||
             state.pursuit?.status === 'moving'
@@ -376,11 +578,11 @@ export function createTaskQueue({
           }
           await call('scape_stop', {}, tools);
         } else if (goals.current) return;
-        if (active !== task) return;
+        if (active !== task || context.signal.aborted) return;
         if (step.choice) {
           const { target, values, confirmed } = step;
           let choice = step.choice;
-          if (step.skill) {
+          if (step.control) {
             const current = await call('scape_inspect_gizmo', { target }, tools);
             if (active !== task || context.signal.aborted) return;
             if (
@@ -389,13 +591,15 @@ export function createTaskQueue({
               )
             )
               return finish('cancelled');
-            const offer = verifiedChoice(current, step.skill.label);
-            if (
-              !offer ||
-              (step.skill.binding ? offer.binding !== step.skill.binding : offer.choice !== choice)
-            )
-              throw Object.assign(new Error(), { code: 'stale_target' });
-            choice = offer.choice;
+            const offers =
+              current?.choices?.filter(
+                offer =>
+                  offer.bindingVersion === 2 &&
+                  offer.binding === step.control.binding &&
+                  typeof offer.choice === 'string',
+              ) ?? [];
+            if (offers.length !== 1) throw Object.assign(new Error(), { code: 'stale_target' });
+            choice = offers[0].choice;
           }
           const result = await call(
             'scape_use_gizmo',
@@ -407,6 +611,12 @@ export function createTaskQueue({
           step.result = { sceneRevision: result.sceneRevision };
           if (step.skill) onSkill?.('operate_control');
         }
+        if (step.action === 'wait')
+          step.effect = { kind: 'wait_elapsed', milliseconds: step.milliseconds };
+        else if (step.action === 'use' && !step.choice) {
+          const receipt = goals.completion;
+          if (receipt?.requestedTarget === step.target) step.effect = receipt;
+        }
         step.status = 'complete';
         task.index++;
         publish();
@@ -414,6 +624,7 @@ export function createTaskQueue({
         context.requestTurn();
       } catch (error) {
         if (active !== task || context.signal.aborted) return;
+        if (error.code === 'notes_generation') return finish('cancelled', 'notes_generation');
         if (
           error.code === 'rate_limited' ||
           (step.action === 'place' && error.code === 'stale_scene')
@@ -445,7 +656,14 @@ export function createTaskQueue({
         )
           throw error;
         const result = finish('failed', error.code);
-        if (step.action === 'approach' && context.observation.pursuit?.player === step.target)
+        if (
+          ['approach', 'follow'].includes(step.action) &&
+          step.operationId &&
+          context.observation.pursuit?.id === step.operationId &&
+          context.observation.pursuit.player === step.target &&
+          context.observation.pursuit.mode === step.action &&
+          ['moving', 'holding'].includes(context.observation.pursuit.status)
+        )
           await call('scape_stop', {}, tools);
         return result;
       }

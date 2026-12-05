@@ -61,6 +61,34 @@ test('an invalid legend cannot smuggle invalid coordinates, labels, overwritten 
     /overlaps/,
   );
 });
+test('BUG-589: catalog configuration gets precise legend repair feedback without permissive conversion', () => {
+  const configured = {
+    emoji: '🎹',
+    configuration: { pitch: 'E', range: '4' },
+    conveyorEmoji: '⬅️',
+  };
+  assert.throws(
+    () => compileDesignLayout(2, 2, ['K'], { K: configured }, view),
+    error => error.code === 'invalid_edit' && /configuration.*values/u.test(error.message),
+  );
+  const { configuration, ...placement } = configured;
+  const corrected = compileDesignLayout(
+    2,
+    2,
+    ['K'],
+    { K: { ...placement, values: configuration } },
+    view,
+  );
+  assert.deepEqual(corrected, [
+    { op: 'place', items: [{ x: 2, y: 2, ...placement, values: configuration }] },
+  ]);
+  assert.throws(
+    () =>
+      compileDesignLayout(2, 2, ['K'], { K: { ...placement, values: configuration, x: 0 } }, view),
+    error => error.code === 'invalid_edit',
+    'correct nesting does not allow arbitrary placement fields',
+  );
+});
 test('unknown creative subjects can select place review, with original instructions and site preserved', () => {
   for (const brief of ['Build a museum.', 'Design an orrery.', 'Create a botanical observatory.'])
     assert.equal(openEndedDesign(brief), true);
@@ -279,4 +307,22 @@ test('a taller design gets a measured site beyond the small starter while preser
   for (const p of [...room.items, ...room.reservedCells, ...entrance, room.chatPositions.speaker])
     assert.ok(p.x < s.x || p.x >= s.x + s.width || p.y < s.y || p.y >= s.y + s.height);
   assert.match(designPlannerPrompt, /inspect_area with another center/);
+});
+
+test('open creative layout planning delegates design scope without requiring a compact venue', () => {
+  assert.equal(openEndedDesign('Build some shit chucky', []), true);
+  assert.match(
+    designPlannerPrompt,
+    /An open-ended creative request delegates subject, size and arrangement/u,
+  );
+  assert.match(
+    designPlannerPrompt,
+    /A venue and its supporting activities are required only when requested or part of your chosen design/u,
+  );
+  assert.doesNotMatch(
+    designPlannerPrompt,
+    /Design the whole place requested|Choose a compact top-down arrangement/u,
+  );
+  assert.match(designPlannerPrompt, /specific location, shape, counts, materials and exclusions/u);
+  assert.match(designPlannerPrompt, /connected, open floor/u);
 });

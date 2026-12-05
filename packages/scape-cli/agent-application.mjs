@@ -29,6 +29,8 @@ export async function agentApplication(
         name: profile.config.name,
         origin: profile.origin,
         conversation: profile.config.provider?.model,
+        planning: profile.config.models?.planning ?? profile.config.provider?.model,
+        review: profile.config.models?.review ?? profile.config.provider?.model,
         decision: profile.config.decision?.model,
         conversationLimit: profile.config.limits?.maxModelCalls ?? 0,
         decisionLimit: profile.config.decision?.maxRequests,

@@ -33,6 +33,45 @@ export async function openConversationNotes({ directory, readOnly = false, now =
     pending = Promise.resolve(),
     closed = false,
     needsPrune = false;
+  // Live consumers, not persisted tombstones. A new signal is a scoped context
+  // generation; deleting even an empty scope retires an in-flight recall.
+  const watches = new Map();
+  const lifetime = new AbortController();
+  const watchKey = row => JSON.stringify([row.scope, row.visitor]);
+  const retire = keys => {
+    const changed = [];
+    const unique = [...new Set(keys)];
+    if (watches.size + unique.filter(key => !watches.has(key)).length > 4096)
+      throw new Error('Too many active note contexts.');
+    for (const key of unique) {
+      let state = watches.get(key);
+      if (!state) {
+        state = { controller: new AbortController(), pending: 0, users: 0 };
+        watches.set(key, state);
+      }
+      const previous = state.controller;
+      state.controller = new AbortController();
+      state.pending++;
+      changed.push([key, state]);
+      previous.abort(
+        Object.assign(new Error('Saved conversation context changed.'), {
+          code: 'request_superseded',
+        }),
+      );
+    }
+    return () => {
+      for (const [key, state] of changed) {
+        state.pending--;
+        if (!state.pending && !state.users) watches.delete(key);
+      }
+    };
+  };
+  const removedKeys = (before, after) => {
+    const retained = new Set(after.map(row => JSON.stringify([row.scope, row.visitor, row.text])));
+    return before
+      .filter(row => !retained.has(JSON.stringify([row.scope, row.visitor, row.text])))
+      .map(watchKey);
+  };
   const privateRead = async (name, maximum) => {
     const handle = await open(name, constants.O_RDONLY | constants.O_NOFOLLOW);
     try {
@@ -63,7 +102,10 @@ export async function openConversationNotes({ directory, readOnly = false, now =
     }
   }
   const prune = () => {
-    rows = rows.filter(row => row.at <= now() && now() - row.at < retention).slice(-256);
+    const next = rows.filter(row => row.at <= now() && now() - row.at < retention).slice(-256);
+    const ready = retire(removedKeys(rows, next));
+    rows = next;
+    ready();
   };
   try {
     const saved = JSON.parse(await privateRead(file, 1024 * 1024));
@@ -93,29 +135,34 @@ export async function openConversationNotes({ directory, readOnly = false, now =
       );
     }
   }
-  const mutate = change => {
+  const mutate = (change, retiring = []) => {
     if (readOnly || closed) throw new Error('Conversation notes are read-only.');
-    const write = pending.then(async () => {
-      prune();
-      const next = change(rows.map(row => ({ ...row }))).slice(-256);
-      const data = JSON.stringify({ version: 1, notes: next });
-      const temp = path.join(folder, `${randomUUID()}.tmp`);
-      let handle;
-      try {
-        handle = await open(temp, 'wx', 0o600);
-        await handle.writeFile(data);
-        await handle.sync();
-        await handle.close();
-        handle = undefined;
-        await rename(temp, file);
-        rows = next;
-      } finally {
-        await handle?.close();
-        await unlink(temp).catch(error => {
-          if (error.code !== 'ENOENT') throw error;
-        });
-      }
-    });
+    const ready = retire(retiring);
+    const write = pending
+      .then(async () => {
+        prune();
+        const next = change(rows.map(row => ({ ...row }))).slice(-256);
+        const readyRemoved = retire(removedKeys(rows, next).filter(key => !retiring.includes(key)));
+        const data = JSON.stringify({ version: 1, notes: next });
+        const temp = path.join(folder, `${randomUUID()}.tmp`);
+        let handle;
+        try {
+          handle = await open(temp, 'wx', 0o600);
+          await handle.writeFile(data);
+          await handle.sync();
+          await handle.close();
+          handle = undefined;
+          await rename(temp, file);
+          rows = next;
+        } finally {
+          readyRemoved();
+          await handle?.close();
+          await unlink(temp).catch(error => {
+            if (error.code !== 'ENOENT') throw error;
+          });
+        }
+      })
+      .finally(ready);
     // Each caller receives its failure; later writes remain usable after recovery.
     pending = write.catch(() => {});
     return write;
@@ -134,11 +181,40 @@ export async function openConversationNotes({ directory, readOnly = false, now =
       return rows.map(row => ({ ...row }));
     },
     async forget(id) {
-      await mutate(rows => rows.filter(row => row.id !== id));
+      await mutate(
+        rows => rows.filter(row => row.id !== id),
+        rows.filter(row => row.id === id).map(watchKey),
+      );
     },
     scope({ origin, room, agent }) {
       const scope = hash([origin, room, agent]);
       return {
+        watch(key) {
+          if (!key || closed)
+            throw new Error('A live visitor identity is required to watch notes.');
+          const id = JSON.stringify([scope, hash(key)]);
+          let state = watches.get(id);
+          if (!state) {
+            if (watches.size >= 4096) throw new Error('Too many active note contexts.');
+            state = { controller: new AbortController(), pending: 0, users: 0 };
+            watches.set(id, state);
+          }
+          state.users++;
+          let stopped = false;
+          return {
+            get signal() {
+              return closed ? lifetime.signal : state.controller.signal;
+            },
+            get pending() {
+              return stopped || closed || state.pending > 0;
+            },
+            close() {
+              if (stopped) return;
+              stopped = true;
+              if (--state.users === 0 && !state.pending) watches.delete(id);
+            },
+          };
+        },
         list(key) {
           prune();
           return key
@@ -154,18 +230,24 @@ export async function openConversationNotes({ directory, readOnly = false, now =
             );
           const visitor = hash(key);
           await mutate(rows => {
+            // Refreshing consent keeps identity so an already queued renewal
+            // cannot evade an owner's deletion of that exact saved note.
+            const prior = rows.find(
+              row => row.scope === scope && row.visitor === visitor && row.text === text,
+            );
             rows = rows.filter(
               row => !(row.scope === scope && row.visitor === visitor && row.text === text),
             );
             const existing = rows.filter(row => row.scope === scope && row.visitor === visitor);
             if (existing.length >= 20) rows = rows.filter(row => row.id !== existing[0].id);
-            rows.push({ id: randomUUID(), scope, visitor, room, text, at: now() });
+            rows.push({ id: prior?.id ?? randomUUID(), scope, visitor, room, text, at: now() });
             return rows;
           });
         },
         async forget(key) {
-          await mutate(rows =>
-            rows.filter(row => !(row.scope === scope && row.visitor === hash(key))),
+          await mutate(
+            rows => rows.filter(row => !(row.scope === scope && row.visitor === hash(key))),
+            [JSON.stringify([scope, hash(key)])],
           );
         },
       };
@@ -173,7 +255,19 @@ export async function openConversationNotes({ directory, readOnly = false, now =
     async close() {
       if (closed) return;
       closed = true;
+      lifetime.abort(
+        Object.assign(new Error('Conversation notes were closed.'), {
+          code: 'request_superseded',
+        }),
+      );
+      for (const state of watches.values())
+        state.controller.abort(
+          Object.assign(new Error('Conversation notes were closed.'), {
+            code: 'request_superseded',
+          }),
+        );
       await pending;
+      watches.clear();
       await release?.();
     },
   };

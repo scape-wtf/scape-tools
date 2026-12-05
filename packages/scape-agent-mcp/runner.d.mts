@@ -21,6 +21,8 @@ export interface AgentConfig {
     preset?: string;
   };
   provider?: { type: string; model: string; baseUrl: string; apiKeyEnv: string | null };
+  /** Optional model IDs on the existing provider; omitted roles inherit provider.model. */
+  models?: { planning?: string; review?: string };
   policy?: string;
   decision?: DecisionConfig;
   /** Debug adds content-free runtime diagnostics to the existing log callback. */
@@ -31,6 +33,8 @@ export interface AgentConfig {
     turnTimeoutMs: number;
     maxToolRounds: number;
     maxOutputTokens: number;
+    /** Explicit review-role output cap; omitted inherits maxOutputTokens. */
+    maxReviewOutputTokens?: number;
     historyTurns: number;
     /** Optional per-process request ceiling. Defaults to 0 (unlimited). */
     maxModelCalls: number;
@@ -60,6 +64,8 @@ export function runAgent(options: {
   useVerifiedSkills?: boolean;
   assetDirectory?: string;
   memoryDirectory?: string;
+  /** Require negotiated backend owner notes; never fall back to local file notes. */
+  requireRemoteNotes?: boolean;
   /** Ephemeral last published exchange for the current speaker in this granted world. */
   conversationHandoff?: {
     read(
@@ -79,7 +85,7 @@ export function runAgent(options: {
     controls:
       | {
           cancelTask(): void | Promise<void>;
-          refreshMemory(): void;
+          refreshMemory(): void | Promise<void>;
           forgetMemory(id: string): Promise<void>;
         }
       | undefined,
